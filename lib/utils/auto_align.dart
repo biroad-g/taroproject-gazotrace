@@ -1,10 +1,12 @@
 import 'dart:math' as math;
+
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/painting.dart';
 
 import 'card_detect.dart';
+import 'feature_match.dart';
 import 'perspective.dart';
 
 /// 2枚の写真を「画像の明暗パターン」で直接照合した結果。
@@ -51,7 +53,7 @@ class MatchScore {
       : (correlation.clamp(0.0, 1.0) * 100.0);
 
   /// 面積が十分に重なっていて、数値を信用してよいか
-  bool get reliable => overlap >= 0.15;
+  bool get reliable => overlap >= 0.06;
 }
 
 /// 検出に失敗したときの初期値（画像全体の四隅）
@@ -109,6 +111,38 @@ List<double> _quadHomography(List<Offset> from, List<Offset> to) {
   ]);
 }
 
+/// 変換 hInv（base の正規化座標 → overlay の正規化座標）が
+/// 画素でどれだけ拡大しているかを返す。
+///
+/// 「同じ名刺を拡大して撮った写真」では、overlay に写っている名刺は
+/// base より大きい。この値を帯域（線の太さ）に掛けてやらないと、
+/// 同じ模様でも太さが食い違って一致率が下がってしまう。
+/// 代表値は、中央付近 3x3 点でのヤコビ行列の行列式の中央値の平方根。
+double _scaleOf(List<double> hInv, int bw, int bh, int ow, int oh) {
+  final dets = <double>[];
+  const pts = [0.25, 0.5, 0.75];
+  for (final u in pts) {
+    for (final v in pts) {
+      final ww = hInv[6] * u + hInv[7] * v + hInv[8];
+      if (ww.abs() < 1e-9) continue;
+      final x = (hInv[0] * u + hInv[1] * v + hInv[2]) / ww;
+      final y = (hInv[3] * u + hInv[4] * v + hInv[5]) / ww;
+      // ヤコビ行列（正規化座標どうし）
+      final j00 = (hInv[0] - x * hInv[6]) / ww;
+      final j01 = (hInv[1] - x * hInv[7]) / ww;
+      final j10 = (hInv[3] - y * hInv[6]) / ww;
+      final j11 = (hInv[4] - y * hInv[7]) / ww;
+      // 画素どうしの拡大率に直す
+      final det = (j00 * j11 - j01 * j10).abs() * (ow / bw) * (oh / bh);
+      if (det.isFinite && det > 1e-6) dets.add(det);
+    }
+  }
+  if (dets.isEmpty) return 1.0;
+  dets.sort();
+  final med = dets[dets.length ~/ 2];
+  return math.sqrt(med).clamp(0.25, 8.0);
+}
+
 /// 2枚の写真を自動照合する。
 ///
 /// 1. 白い紙（名刺など）の四隅を検出して大まかな位置合わせをする
@@ -134,6 +168,19 @@ Future<RegistrationResult?> registerOverlayImages(
 
   var refined = false;
   var residual = double.infinity;
+
+  // ★ まず「文字や絵の特徴点」で合わせてみる。
+  // 紙の四隅は拡大して撮るとはみ出すが、文字の角や線の交差は
+  // 拡大しても必ず写っているので、こちらのほうが粘り強い。
+  try {
+    final fm = await matchByFeatures(base, overlay);
+    if (fm != null && fm.inliers >= 8) {
+      hInv = invertHomography(fm.homography);
+      refined = true;
+    }
+  } catch (_) {
+    // 特徴点が取れない写真もある。その場合は四隅をたよりにする。
+  }
 
   // 照合は「影や照明ムラを消した DoG 画像」で行う。
   // ふつうの明るさのままだと、照明の違いが収束先を狂わせる。
@@ -175,17 +222,63 @@ Future<RegistrationResult?> registerOverlayImages(
   const iters = [24, 20, 14, 10];
   const strides = [1, 1, 2, 2];
 
+  // 紙の内側だけを見るマスク。拡大写真では画面の外側が広く、
+  // それを混ぜると一致率が下がるので、名刺の中だけに限定する。
+  final bMask = baseQuad.length == 4 ? _shrinkQuad(baseQuad, 0.04) : null;
+
   for (var s = 0; s < scales.length; s++) {
     final b = await _grayFrom(base, scales[s]);
     final o = await _grayFrom(overlay, scales[s]);
     if (b == null || o == null) continue;
 
-    final res = _refineByNccDog(b, o, hInv, iters[s], strides[s]);
+    final res = _refineByNccDog(
+      b,
+      o,
+      hInv,
+      iters[s],
+      strides[s],
+      bQuad: bMask,
+      minShare: 0.08,
+    );
     if (res != null) {
       hInv = res.$1;
       residual = res.$2;
       refined = true;
     }
+  }
+
+  // 四隅がたよりにならない写真（拡大写真・角が画面外）に備えて、
+  // 拡大率と向きの総当たりでもう一度探す。良いほうを採用する。
+  try {
+    final alt = await _searchByScaleAndAngle(base, overlay,
+        bQuad: baseQuad.length == 4 ? baseQuad : null);
+    if (alt != null) {
+      final altH = alt.$1;
+      final sc = alt.$2;
+      final bb = await _grayFrom(base, 384);
+      final oo = await _grayFrom(overlay, 384);
+      if (bb != null && oo != null) {
+        final ss = math.min(bb.w, bb.h);
+        final q1 = math.max(2, (ss * 0.013).round());
+        final q2 = math.max(8, (ss * 0.083).round());
+        final maskQ = baseQuad.length == 4 ? _shrinkQuad(baseQuad, 0.04) : null;
+        final bB = _bandPass(bb, q1, q2);
+        final sco = _scaleOf(hInv, bb.w, bb.h, oo.w, oo.h);
+        final oB = _bandPass(
+          oo,
+          math.max(1, (q1 * sco).round()),
+          math.max(2, (q2 * sco).round()),
+        );
+        final cur = _correlate(bb, bB, oo, oB, hInv, maskQ, null, 2).corr;
+        if (sc > cur + 0.05) {
+          hInv = altH;
+          residual = sc;
+          refined = true;
+        }
+      }
+    }
+  } catch (_) {
+    // 予備の探索が失敗しても、これまでの結果は残す
   }
 
   final h = invertHomography(hInv);
@@ -204,6 +297,114 @@ Future<RegistrationResult?> registerOverlayImages(
     baseQuad: baseQuad,
     overlayQuad: overlayQuad,
   );
+}
+
+
+/// 拡大率と向きを全方向に総当たりして、大まかな位置合わせの候補を探す。
+///
+/// 名刺の四隅が画面の外に出てしまう「拡大写真」では、四隅をたよりに
+/// 詰める道が使えない。そこで、拡大率と回転角を少しずつ変えながら
+/// 一致率を測り、良さそうな上位を出発点にして同じ方法で詰める。
+/// 返り値は (base→overlay の変換, その一致率)。見つからなければ null。
+Future<(List<double>, double)?> _searchByScaleAndAngle(
+  ui.Image base,
+  ui.Image overlay, {
+  List<Offset>? bQuad,
+}) async {
+  const maxDim = 96;
+  final b = await _grayFrom(base, maxDim);
+  final o = await _grayFrom(overlay, maxDim);
+  if (b == null || o == null) return null;
+
+  final shortSide = math.min(b.w, b.h);
+  final r1 = math.max(2, (shortSide * 0.013).round());
+  final r2 = math.max(8, (shortSide * 0.083).round());
+  final bBand = _bandPass(b, r1, r2);
+  final mask = bQuad == null ? null : _shrinkQuad(bQuad, 0.04);
+
+  // 拡大率の候補（1.18 倍ずつ）
+  final scales = <double>[for (var k = 0; k < 22; k++) 0.22 * math.pow(1.18, k)];
+
+  final bands = <double, Float32List>{};
+  Float32List bandFor(double s) => bands.putIfAbsent(
+        s,
+        () => _bandPass(
+          o,
+          math.max(1, (r1 * s).round()),
+          math.max(2, (r2 * s).round()),
+        ),
+      );
+
+  final cands = <List<dynamic>>[];
+  // 位置ずれも粗く探す（拡大写真では名刺が画面のどこに写るか分からない）
+  final offs = [for (var k = -4; k <= 4; k++) k * 0.075];
+  for (final s in scales) {
+    for (var deg = 0; deg < 360; deg += 20) {
+      final t = deg * math.pi / 180.0;
+      final cs = math.cos(t), sn = math.sin(t);
+      // base の正規化座標 → overlay の正規化座標（相似変換）
+      final base = <double>[
+        s * cs, -s * sn, 0.5 - (s * cs * 0.5 - s * sn * 0.5),
+        s * sn, s * cs, 0.5 - (s * sn * 0.5 + s * cs * 0.5),
+        0.0, 0.0, 1.0,
+      ];
+      final sf = _scaleOf(base, b.w, b.h, o.w, o.h);
+      final band = bandFor(sf);
+      for (final tx in offs) {
+        for (final ty in offs) {
+          final h = List<double>.from(base);
+          h[2] += tx;
+          h[5] += ty;
+          final res = _correlate(b, bBand, o, band, h, mask, null, 3);
+          if (res.overlap < 0.06) continue;
+          cands.add([res.corr, h, s]);
+        }
+      }
+    }
+  }
+  if (cands.isEmpty) return null;
+  cands.sort((a, b) => (b[0] as double).compareTo(a[0] as double));
+
+  // 上位の候補を、解像度を上げながら詰める
+  (List<double>, double)? best;
+  final top = cands.take(6).toList();
+  for (final c in top) {
+    var h = c[1] as List<double>;
+    for (final md in [128, 192, 256, 384, 480]) {
+      final bb = await _grayFrom(base, md);
+      final oo = await _grayFrom(overlay, md);
+      if (bb == null || oo == null) continue;
+      final res2 = _refineByNccDog(
+        bb,
+        oo,
+        h,
+        md <= 192 ? 26 : 22,
+        1,
+        bQuad: mask,
+        minShare: 0.08,
+      );
+      if (res2 != null) h = res2.$1;
+    }
+    // 最終的な一致率（少し間引いて測る）
+    final fb = await _grayFrom(base, 384);
+    final fo = await _grayFrom(overlay, 384);
+    if (fb == null || fo == null) continue;
+    final sf = math.min(fb.w, fb.h);
+    final fr1 = math.max(2, (sf * 0.013).round());
+    final fr2 = math.max(8, (sf * 0.083).round());
+    final fbBand = _bandPass(fb, fr1, fr2);
+    final sc = _scaleOf(h, fb.w, fb.h, fo.w, fo.h);
+    final foBand = _bandPass(
+      fo,
+      math.max(1, (fr1 * sc).round()),
+      math.max(2, (fr2 * sc).round()),
+    );
+    final fin = _correlate(fb, fbBand, fo, foBand, h, mask, null, 2);
+    if (best == null || fin.corr > best.$2) {
+      best = (h, fin.corr);
+    }
+  }
+  return best;
 }
 
 /// 2枚の写真の一致率を計算する。
@@ -236,9 +437,19 @@ Future<MatchScore> computeMatchScore(
   final r1 = math.max(2, (shortSide * 0.013).round());
   final r2 = math.max(8, (shortSide * 0.083).round());
   final bBand = _bandPass(b, r1, r2);
-  final oBand = _bandPass(o, r1, r2);
 
   final hInv = invertHomography(h);
+
+  // ★ 拡大写真に強くする要点：重ね画像に写っている名刺の大きさは
+  // ホモグラフィの拡大率で決まる。拡大写真なら向こうの文字は大きく
+  // 写っているので、比べる帯域（線の太さ）も同じだけ太くしてやる。
+  // これがないと、同じ名刺でも線の太さが食い違って一致率が落ちる。
+  final scale = _scaleOf(hInv, b.w, b.h, o.w, o.h);
+  final oBand = _bandPass(
+    o,
+    math.max(1, (r1 * scale).round()),
+    math.max(2, (r2 * scale).round()),
+  );
   const stride = 2;
 
   // 1回目：全体で比べる
@@ -579,16 +790,35 @@ Future<_Gray?> _grayFrom(ui.Image src, int maxDim) async {
   _Gray o,
   List<double> hInit,
   int maxIter,
-  int stride,
-) {
+  int stride, {
+  List<Offset>? bQuad,
+  double minShare = 0.0,
+}) {
   final shortSide = math.min(b.w, b.h);
   final r1 = math.max(2, (shortSide * 0.013).round());
   final r2 = math.max(8, (shortSide * 0.083).round());
   final bBand = _bandPass(b, r1, r2);
-  final oBand = _bandPass(o, r1, r2);
+
+  // 拡大率に応じて重ね画像の帯域を太くする。
+  // 拡大写真では向こうの文字が大きく写っているので、
+  // 同じ太さのフィルタで見ると線が食い違ってしまう。
+  final bandCache = <int, Float32List>{};
+  Float32List bandFor(double scale) {
+    final s = scale.clamp(0.25, 8.0);
+    final key = (s * 50).round();
+    return bandCache.putIfAbsent(
+      key,
+      () => _bandPass(
+        o,
+        math.max(1, (r1 * s).round()),
+        math.max(2, (r2 * s).round()),
+      ),
+    );
+  }
 
   var h = List<double>.from(hInit);
-  var best = _correlate(b, bBand, o, oBand, h, null, null, stride).corr;
+  var scale = _scaleOf(h, b.w, b.h, o.w, o.h);
+  var best = _correlate(b, bBand, o, bandFor(scale), h, bQuad, null, stride).corr;
   if (!best.isFinite) return null;
 
   final cap = ((b.w ~/ stride) + 1) * ((b.h ~/ stride) + 1);
@@ -599,11 +829,14 @@ Future<_Gray?> _grayFrom(ui.Image src, int maxDim) async {
   final g = Float64List(8);
 
   for (var iter = 0; iter < maxIter; iter++) {
+    scale = _scaleOf(h, b.w, b.h, o.w, o.h);
+    final oBand = bandFor(scale);
     var n = 0;
     for (var j = 0; j < b.h; j += stride) {
       final v = (j + 0.5) / b.h;
       for (var i = 0; i < b.w; i += stride) {
         final u = (i + 0.5) / b.w;
+        if (bQuad != null && !_insideQuad(bQuad, u, v)) continue;
         final ww = h[6] * u + h[7] * v + 1.0;
         if (ww.abs() < 1e-9) continue;
         final x = (h[0] * u + h[1] * v + h[2]) / ww;
@@ -718,8 +951,9 @@ Future<_Gray?> _grayFrom(ui.Image src, int maxDim) async {
         h[8],
       ];
       final hn = _normalizeHomography(cand);
-      final sc = _correlate(b, bBand, o, oBand, hn, null, null, stride).corr;
-      if (sc > best + 1e-9) {
+      final ev = _correlate(b, bBand, o, bandFor(scale), hn, bQuad, null, stride);
+      final sc = ev.corr;
+      if (sc > best + 1e-9 && ev.overlap >= minShare) {
         h = hn;
         best = sc;
         accepted = true;
