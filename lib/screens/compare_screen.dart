@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -7,10 +10,13 @@ import 'package:image_picker/image_picker.dart';
 import '../app_theme.dart';
 import '../services/auth_service.dart';
 import '../services/settings_service.dart';
+import '../utils/perspective.dart';
 import '../widgets/alignment_grid_painter.dart';
 import 'lock_screen.dart';
 
 /// 画像を重ねて見比べるメイン画面。
+/// 拡大縮小・回転・移動に加えて、4隅を指定した台形補正（射影変換）で
+/// 角度の違う写真（名刺など）もピッタリ重ねられる。
 class CompareScreen extends StatefulWidget {
   const CompareScreen({super.key});
 
@@ -23,6 +29,8 @@ class _CompareScreenState extends State<CompareScreen>
   // ---- 画像 ----
   ImageProvider? _baseImage;
   ImageProvider? _overlayImage;
+  Size _basePixelSize = Size.zero;
+  Size _overlayPixelSize = Size.zero;
 
   // ---- 重ね画像の変換状態 ----
   double _scale = 1.0;
@@ -36,11 +44,19 @@ class _CompareScreenState extends State<CompareScreen>
   Offset _startOffset = Offset.zero;
   Offset _startFocal = Offset.zero;
 
+  // ---- 四隅補正（射影変換） ----
+  bool _quadMode = false;
+  List<Offset>? _srcQuadNorm; // 重ね画像の4隅（キャンバスに対する 0..1）
+  List<Offset>? _dstQuadNorm; // 合わせ先の4隅（キャンバスに対する 0..1）
+  bool _editBaseCorners = false; // ハンドルで調整する対象（false=重ね画像, true=基準画像）
+  bool _rectifyMode = false; // 両方の写真を正面（長方形）に補正して重ねるモード
+  Size _canvasSize = Size.zero;
+
   // ---- 表示コントロール ----
   double _opacity = 0.55;
   bool _showOverlay = true;
   bool _showGrid = false;
-  bool _peekingBase = false; // 押している間だけ土台を表示
+  bool _peekingBase = false;
 
   // ライフサイクル（バックグラウンド→復帰で再ロック）
   bool _needsRelock = false;
@@ -83,31 +99,43 @@ class _CompareScreenState extends State<CompareScreen>
     }
   }
 
-  void _loadSamples() {
-    setState(() {
-      _baseImage = const AssetImage('assets/samples/sample_base.jpg');
-      _overlayImage = const AssetImage('assets/samples/sample_overlay.jpg');
-      _resetTransform(silent: true);
-      _opacity = 0.55;
-      _showOverlay = true;
-    });
+  // ---------- 画像の読み込み ----------
+  Future<void> _loadSamples() async {
+    try {
+      final baseData = await rootBundle.load('assets/samples/meishi_base.jpg');
+      final overlayData =
+          await rootBundle.load('assets/samples/meishi_overlay.jpg');
+      final baseBytes = baseData.buffer.asUint8List();
+      final overlayBytes = overlayData.buffer.asUint8List();
+
+      final baseImg = await decodeImageFromList(baseBytes);
+      final overlayImg = await decodeImageFromList(overlayBytes);
+
+      if (!mounted) return;
+      setState(() {
+        _baseImage = MemoryImage(baseBytes);
+        _overlayImage = MemoryImage(overlayBytes);
+        _basePixelSize = Size(baseImg.width.toDouble(), baseImg.height.toDouble());
+        _overlayPixelSize =
+            Size(overlayImg.width.toDouble(), overlayImg.height.toDouble());
+        _resetAllTransform(silent: true);
+        _opacity = 0.55;
+        _showOverlay = true;
+      });
+    } catch (e) {
+      // サンプルが無い場合は空のまま（ユーザーが画像を選ぶ）
+      if (kDebugMode) {
+        debugPrint('sample load failed: $e');
+      }
+      if (mounted) {
+        setState(() {
+          _loadError = 'サンプル画像の読み込みに失敗しました: $e';
+        });
+      }
+    }
   }
 
-  void _resetTransform({bool silent = false}) {
-    void apply() {
-      _scale = 1.0;
-      _rotation = 0.0;
-      _offset = Offset.zero;
-      _flipHorizontal = false;
-    }
-
-    if (silent) {
-      apply();
-    } else {
-      setState(apply);
-      _toast('位置・拡大率・回転をリセットしました');
-    }
-  }
+  String? _loadError;
 
   Future<void> _pickImage({required bool isBase}) async {
     try {
@@ -119,16 +147,21 @@ class _CompareScreenState extends State<CompareScreen>
       );
       if (file == null) return;
       final Uint8List bytes = await file.readAsBytes();
+      final decoded = await decodeImageFromList(bytes);
       if (!mounted) return;
       setState(() {
         final provider = MemoryImage(bytes);
         if (isBase) {
           _baseImage = provider;
+          _basePixelSize = Size(decoded.width.toDouble(), decoded.height.toDouble());
         } else {
           _overlayImage = provider;
+          _overlayPixelSize =
+              Size(decoded.width.toDouble(), decoded.height.toDouble());
+          _clearQuad();
         }
       });
-      _toast(isBase ? '土台の画像を読み込みました' : '重ねる画像を読み込みました');
+      _toast(isBase ? '基準の写真を読み込みました' : '重ねる写真を読み込みました');
     } catch (e) {
       _toast('画像を読み込めませんでした。もう一度お試しください。');
     }
@@ -141,6 +174,30 @@ class _CompareScreenState extends State<CompareScreen>
       ..showSnackBar(
         SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
       );
+  }
+
+  void _clearQuad() {
+    _srcQuadNorm = null;
+    _dstQuadNorm = null;
+  }
+
+  void _resetAllTransform({bool silent = false}) {
+    void apply() {
+      _scale = 1.0;
+      _rotation = 0.0;
+      _offset = Offset.zero;
+      _flipHorizontal = false;
+      _clearQuad();
+      _quadMode = false;
+      _rectifyMode = false;
+    }
+
+    if (silent) {
+      apply();
+    } else {
+      setState(apply);
+      _toast('位置・拡大率・回転・四隅補正をリセットしました');
+    }
   }
 
   // ---------- ジェスチャ処理 ----------
@@ -163,6 +220,103 @@ class _CompareScreenState extends State<CompareScreen>
     _startScale = _scale;
     _startRotation = _rotation;
     _startOffset = _offset;
+  }
+
+  // ---------- 四隅補正 ----------
+  Future<void> _autoFit() async {
+    if (_basePixelSize == Size.zero || _overlayPixelSize == Size.zero) return;
+    if (_canvasSize == Size.zero) return;
+
+    // 画像から用紙（名刺など）の四隅を検出
+    List<Offset>? baseCorners;
+    List<Offset>? overlayCorners;
+    try {
+      final baseNative = await _decodeNative(_baseImage);
+      if (baseNative != null) baseCorners = await detectCardCorners(baseNative);
+      final overlayNative = await _decodeNative(_overlayImage);
+      if (overlayNative != null) {
+        overlayCorners = await detectCardCorners(overlayNative);
+      }
+    } catch (_) {
+      // 検出失敗時は画像全体の四隅を使う
+    }
+
+    baseCorners ??= const [
+      Offset(0, 0),
+      Offset(1, 0),
+      Offset(1, 1),
+      Offset(0, 1),
+    ];
+    overlayCorners ??= const [
+      Offset(0, 0),
+      Offset(1, 0),
+      Offset(1, 1),
+      Offset(0, 1),
+    ];
+
+    final baseRect = containRect(_basePixelSize, _canvasSize);
+    final overlayRect = containRect(_overlayPixelSize, _canvasSize);
+
+    Offset toCanvas(Rect rect, Offset n) => Offset(
+          rect.left + n.dx * rect.width,
+          rect.top + n.dy * rect.height,
+        );
+
+    final dst = baseCorners
+        .map((n) => toCanvas(baseRect, n))
+        .map((p) => Offset(p.dx / _canvasSize.width, p.dy / _canvasSize.height))
+        .toList();
+    final src = overlayCorners
+        .map((n) => toCanvas(overlayRect, n))
+        .map((p) => Offset(p.dx / _canvasSize.width, p.dy / _canvasSize.height))
+        .toList();
+
+    setState(() {
+      _srcQuadNorm = src;
+      _dstQuadNorm = dst;
+      _quadMode = true;
+      _showOverlay = true;
+      _opacity = _opacity < 0.05 ? 0.5 : _opacity;
+    });
+    _toast('四隅を自動で合わせました。丸をつまんで微調整できます');
+  }
+
+  /// ImageProvider から ui.Image を取り出す。
+  Future<ui.Image?> _decodeNative(ImageProvider? provider) async {
+    if (provider == null) return null;
+    final completer = Completer<ui.Image?>();
+    provider.resolve(ImageConfiguration.empty).addListener(
+          ImageStreamListener(
+            (info, _) {
+              if (!completer.isCompleted) completer.complete(info.image);
+            },
+            onError: (_, __) {
+              if (!completer.isCompleted) completer.complete(null);
+            },
+          ),
+        );
+    return completer.future;
+  }
+
+  void _onHandleDrag(int index, Offset delta) {
+    final target = _editBaseCorners ? _dstQuadNorm : _srcQuadNorm;
+    if (target == null || _canvasSize == Size.zero) return;
+    setState(() {
+      final quad = List<Offset>.from(target);
+      final d = Offset(
+        delta.dx / _canvasSize.width,
+        delta.dy / _canvasSize.height,
+      );
+      quad[index] = Offset(
+        (quad[index].dx + d.dx).clamp(-0.5, 1.5),
+        (quad[index].dy + d.dy).clamp(-0.5, 1.5),
+      );
+      if (_editBaseCorners) {
+        _dstQuadNorm = quad;
+      } else {
+        _srcQuadNorm = quad;
+      }
+    });
   }
 
   // ---------- ビルド ----------
@@ -192,6 +346,14 @@ class _CompareScreenState extends State<CompareScreen>
         child: Column(
           children: [
             _buildImageCards(),
+            if (_loadError != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  _loadError!,
+                  style: const TextStyle(fontSize: 10, color: Color(0xFFAE2222)),
+                ),
+              ),
             const SizedBox(height: 8),
             Expanded(child: _buildCanvas()),
             _buildControls(),
@@ -201,7 +363,7 @@ class _CompareScreenState extends State<CompareScreen>
     );
   }
 
-  /// 上部：2枚の画像サムネイルカード（土台画像／重ねる画像）
+  /// 上部：2枚の画像サムネイルカード
   Widget _buildImageCards() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
@@ -209,9 +371,9 @@ class _CompareScreenState extends State<CompareScreen>
         children: [
           Expanded(
             child: _ImageCard(
-              label: '土台（古い絵）',
+              label: '基準（古い写真）',
               provider: _baseImage,
-              badge: '土台',
+              badge: '基準',
               color: AppColors.ink,
               onTap: () => _pickImage(isBase: true),
             ),
@@ -219,7 +381,7 @@ class _CompareScreenState extends State<CompareScreen>
           const SizedBox(width: 12),
           Expanded(
             child: _ImageCard(
-              label: '重ねる（新しい絵）',
+              label: '重ねる（照合する写真）',
               provider: _overlayImage,
               badge: '重ね',
               color: AppColors.vermilion,
@@ -249,85 +411,285 @@ class _CompareScreenState extends State<CompareScreen>
               ),
             ],
           ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // 土台画像
-              if (_baseImage != null)
-                Positioned.fill(
-                  child: Image(
-                    image: _baseImage!,
-                    fit: BoxFit.contain,
-                    gaplessPlayback: true,
-                  ),
-                )
-              else
-                const _EmptyCanvasHint(
-                  icon: Icons.add_photo_alternate_outlined,
-                  text: '「土台」をタップして古い絵を\n読み込んでください',
-                ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              _canvasSize = constraints.biggest;
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  // 基準画像
+                  if (_baseImage != null)
+                    Positioned.fill(child: _buildBaseLayer())
+                  else
+                    const _EmptyCanvasHint(
+                      icon: Icons.add_photo_alternate_outlined,
+                      text: '「基準」をタップして写真を\n読み込んでください',
+                    ),
 
-              // 重ね画像（ジェスチャで拡大縮小・移動・回転）
-              if (_overlayImage != null && _showOverlay && !_peekingBase)
-                Positioned.fill(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onScaleStart: _onScaleStart,
-                    onScaleUpdate: _onScaleUpdate,
-                    onScaleEnd: _onScaleEnd,
-                    child: ClipRect(
-                      child: Transform(
-                        alignment: Alignment.center,
-                        transform: _buildMatrix(),
-                        child: Opacity(
-                          opacity: _opacity,
-                          child: Image(
-                            image: _overlayImage!,
-                            fit: BoxFit.contain,
-                            gaplessPlayback: true,
+                  // 重ね画像（ジェスチャ + 四隅補正）
+                  if (_overlayImage != null && _showOverlay && !_peekingBase)
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onScaleStart: _onScaleStart,
+                        onScaleUpdate: _onScaleUpdate,
+                        onScaleEnd: _onScaleEnd,
+                        child: ClipRect(
+                          child: Transform(
+                            alignment: Alignment.center,
+                            transform: _buildMatrix(),
+                            child: _buildOverlayLayer(),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
 
-              // 補助線グリッド
-              if (_showGrid)
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: AlignmentGridPainter(
-                        color: AppColors.gold.withValues(alpha: 0.75),
+                  // 補助線グリッド
+                  if (_showGrid)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          painter: AlignmentGridPainter(
+                            color: AppColors.gold.withValues(alpha: 0.75),
+                          ),
+                        ),
                       ),
                     ),
+
+                  // 四隅ハンドル
+                  if (_quadMode && _dstQuadNorm != null)
+                    Positioned.fill(child: _buildQuadHandles()),
+
+                  // 四隅編集の対象切り替え
+                  if (_quadMode)
+                    Positioned(
+                      left: 12,
+                      bottom: 12,
+                      child: GestureDetector(
+                        onTap: () => setState(() {
+                          _editBaseCorners = !_editBaseCorners;
+                        }),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: _editBaseCorners
+                                ? AppColors.ink
+                                : AppColors.vermilion,
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            _editBaseCorners ? '調整中：基準の四隅' : '調整中：重ねの四隅',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                  // 状態チップ
+                  Positioned(
+                    left: 12,
+                    top: 12,
+                    child: _StatusChip(
+                      presenting: _peekingBase || !_showOverlay
+                          ? '基準のみ'
+                          : _rectifyMode
+                              ? 'まっすぐ比較 ${(_opacity * 100).round()}%'
+                              : _quadMode
+                                  ? '四隅補正 ${(_opacity * 100).round()}%'
+                                  : '重ね合わせ ${(_opacity * 100).round()}%',
+                    ),
                   ),
-                ),
 
-              // 状態チップ
-              Positioned(
-                left: 12,
-                top: 12,
-                child: _StatusChip(
-                  presenting: _peekingBase || !_showOverlay
-                      ? '古い絵のみ'
-                      : '重ね合わせ ${(_opacity * 100).round()}%',
-                ),
-              ),
-
-              // ズーム率チップ
-              Positioned(
-                right: 12,
-                top: 12,
-                child: _StatusChip(
-                  presenting: '×${_scale.toStringAsFixed(2)}  '
-                      '${(_rotation * 180 / math.pi).toStringAsFixed(0)}°',
-                ),
-              ),
-            ],
+                  // ズーム率チップ
+                  Positioned(
+                    right: 12,
+                    top: 12,
+                    child: _StatusChip(
+                      presenting: '×${_scale.toStringAsFixed(2)}  '
+                          '${(_rotation * 180 / math.pi).toStringAsFixed(0)}°',
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
+    );
+  }
+
+  /// まっすぐ比較モードの出力先（基準の四隅から作る長方形）
+  Rect? _canonicalRect() {
+    if (_dstQuadNorm == null || _canvasSize == Size.zero) return null;
+    final q = _dstQuadNorm!
+        .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+        .toList();
+    double d(Offset a, Offset b) => (a - b).distance;
+    final wAvg = (d(q[0], q[1]) + d(q[3], q[2])) / 2;
+    final hAvg = (d(q[0], q[3]) + d(q[1], q[2])) / 2;
+    if (wAvg <= 0 || hAvg <= 0) return null;
+    return containRect(Size(wAvg, hAvg), _canvasSize);
+  }
+
+  Widget _buildBaseLayer() {
+    final plain = Image(
+      image: _baseImage!,
+      fit: BoxFit.contain,
+      gaplessPlayback: true,
+    );
+
+    if (!_rectifyMode) return plain;
+    final dstQuad = _dstQuadNorm;
+    final target = _canonicalRect();
+    if (dstQuad == null || target == null) return plain;
+
+    final src = dstQuad
+        .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+        .toList();
+    final dst = [
+      target.topLeft,
+      target.topRight,
+      target.bottomRight,
+      target.bottomLeft,
+    ];
+    return Transform(
+      alignment: Alignment.topLeft,
+      transform: homographyFromQuad(src, dst),
+      child: plain,
+    );
+  }
+
+  Widget _buildOverlayLayer() {
+    final child = Opacity(
+      opacity: _opacity,
+      child: Image(
+        image: _overlayImage!,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+      ),
+    );
+
+    if (!_quadMode || _srcQuadNorm == null || _dstQuadNorm == null) {
+      return child;
+    }
+
+    // まっすぐ比較：重ね画像も基準と同じ長方形に補正する
+    if (_rectifyMode) {
+      final target = _canonicalRect();
+      if (target != null) {
+        final src = _srcQuadNorm!
+            .map((n) =>
+                Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+            .toList();
+        final dst = [
+          target.topLeft,
+          target.topRight,
+          target.bottomRight,
+          target.bottomLeft,
+        ];
+        return Transform(
+          alignment: Alignment.topLeft,
+          transform: homographyFromQuad(src, dst),
+          child: child,
+        );
+      }
+    }
+
+    final src = _srcQuadNorm!
+        .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+        .toList();
+    final dst = _dstQuadNorm!
+        .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+        .toList();
+
+    return Transform(
+      alignment: Alignment.topLeft,
+      transform: homographyFromQuad(src, dst),
+      child: child,
+    );
+  }
+
+  Widget _buildQuadHandles() {
+    final List<Offset> active =
+        (_editBaseCorners ? _dstQuadNorm : _srcQuadNorm) ?? const <Offset>[];
+    final points = active
+        .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+        .toList();
+    const labels = ['左上', '右上', '右下', '左下'];
+
+    return Stack(
+      children: [
+        // 4隅を結ぶ枠線
+        Positioned.fill(
+          child: IgnorePointer(
+            child: CustomPaint(
+              painter: _QuadOutlinePainter(points),
+            ),
+          ),
+        ),
+        for (var i = 0; i < points.length; i++)
+          Positioned(
+            left: points[i].dx - 22,
+            top: points[i].dy - 22,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onPanUpdate: (d) => _onHandleDrag(i, d.delta),
+              child: SizedBox(
+                width: 44,
+                height: 44,
+                child: Center(
+                  child: Container(
+                    width: 26,
+                    height: 26,
+                    decoration: BoxDecoration(
+                      color: AppColors.gold,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white, width: 2.5),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.35),
+                          blurRadius: 6,
+                          offset: const Offset(0, 2),
+                        ),
+                      ],
+                    ),
+                    child: const Icon(Icons.open_with_rounded,
+                        size: 14, color: AppColors.ink),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        // ラベル
+        for (var i = 0; i < points.length; i++)
+          Positioned(
+            left: points[i].dx + 14,
+            top: points[i].dy - 10,
+            child: IgnorePointer(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.5),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  labels[i],
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -444,12 +806,67 @@ class _CompareScreenState extends State<CompareScreen>
                 icon: Icons.restart_alt_rounded,
                 label: '戻す',
                 color: AppColors.crimson,
-                onTap: _resetTransform,
+                onTap: () => _resetAllTransform(),
               ),
             ],
           ),
-          const SizedBox(height: 6),
-          // 押している間だけ古い絵を表示するボタン
+          const SizedBox(height: 8),
+          // 四隅補正の行
+          Row(
+            children: [
+              Expanded(
+                child: _QuadButton(
+                  icon: Icons.auto_fix_high_rounded,
+                  label: '自動で合わせる',
+                  filled: true,
+                  onTap: _autoFit,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _QuadButton(
+                  icon: Icons.straighten_rounded,
+                  label: _rectifyMode ? 'まっすぐ比較 ON' : 'まっすぐ比較',
+                  filled: _rectifyMode,
+                  onTap: () async {
+                    if (_srcQuadNorm == null || _dstQuadNorm == null) {
+                      await _autoFit();
+                    }
+                    if (!mounted) return;
+                    setState(() {
+                      _rectifyMode = !_rectifyMode;
+                      if (_rectifyMode) {
+                        _quadMode = false;
+                        _showOverlay = true;
+                      }
+                    });
+                    _toast(_rectifyMode
+                        ? '両方の写真を正面に補正して重ねました'
+                        : 'まっすぐ比較を解除しました');
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _QuadButton(
+                  icon: _quadMode
+                      ? Icons.check_circle_rounded
+                      : Icons.crop_free_rounded,
+                  label: _quadMode ? '四隅 ON' : '四隅 OFF',
+                  filled: false,
+                  onTap: () => setState(() {
+                    _quadMode = !_quadMode;
+                    if (_quadMode) {
+                      _rectifyMode = false;
+                      if (_dstQuadNorm == null) _autoFit();
+                    }
+                  }),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          // 押している間だけ基準画像を表示するボタン
           GestureDetector(
             onTapDown: (_) => setState(() => _peekingBase = true),
             onTapUp: (_) => setState(() => _peekingBase = false),
@@ -469,7 +886,7 @@ class _CompareScreenState extends State<CompareScreen>
                       size: 16, color: AppColors.inkSoft),
                   SizedBox(width: 8),
                   Text(
-                    '長押しで古い絵だけを見る',
+                    '長押しで基準の写真だけを見る',
                     style: TextStyle(
                       fontSize: 12,
                       color: AppColors.inkSoft,
@@ -551,7 +968,7 @@ class _CompareScreenState extends State<CompareScreen>
                       child: OutlinedButton.icon(
                         onPressed: () => _pickImage(isBase: true),
                         icon: const Icon(Icons.photo_library_outlined),
-                        label: const Text('土台の画像を選び直す'),
+                        label: const Text('基準の写真を選び直す'),
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -560,7 +977,7 @@ class _CompareScreenState extends State<CompareScreen>
                       child: OutlinedButton.icon(
                         onPressed: () => _pickImage(isBase: false),
                         icon: const Icon(Icons.layers_outlined),
-                        label: const Text('重ねる画像を選び直す'),
+                        label: const Text('重ねる写真を選び直す'),
                       ),
                     ),
                   ],
@@ -570,6 +987,88 @@ class _CompareScreenState extends State<CompareScreen>
           },
         );
       },
+    );
+  }
+}
+
+/// 四隅を結ぶ枠線
+class _QuadOutlinePainter extends CustomPainter {
+  _QuadOutlinePainter(this.points);
+
+  final List<Offset> points;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (points.length != 4) return;
+    final paint = Paint()
+      ..color = AppColors.gold
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0;
+
+    final path = Path()
+      ..moveTo(points[0].dx, points[0].dy)
+      ..lineTo(points[1].dx, points[1].dy)
+      ..lineTo(points[2].dx, points[2].dy)
+      ..lineTo(points[3].dx, points[3].dy)
+      ..close();
+
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _QuadOutlinePainter oldDelegate) =>
+      oldDelegate.points != points;
+}
+
+/// 四隅補正のボタン
+class _QuadButton extends StatelessWidget {
+  const _QuadButton({
+    required this.icon,
+    required this.label,
+    required this.filled,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool filled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 11),
+        decoration: BoxDecoration(
+          color: filled ? AppColors.ink : AppColors.washi,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: filled ? AppColors.ink : AppColors.washiDark,
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon,
+                size: 15,
+                color: filled ? Colors.white : AppColors.inkSoft),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: filled ? Colors.white : AppColors.inkSoft,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -786,7 +1285,8 @@ class _EmptyCanvasHint extends StatelessWidget {
           Text(
             text,
             textAlign: TextAlign.center,
-            style: const TextStyle(color: Colors.white54, fontSize: 12.5, height: 1.6),
+            style: const TextStyle(
+                color: Colors.white54, fontSize: 12.5, height: 1.6),
           ),
         ],
       ),
