@@ -278,7 +278,12 @@ class _CompareScreenState extends State<CompareScreen>
       _showOverlay = true;
       _opacity = _opacity < 0.05 ? 0.5 : _opacity;
     });
-    _toast('四隅を自動で合わせました。丸をつまんで微調整できます');
+    if (_rectifyMode) {
+      setState(() => _quadMode = false);
+      _toast('まっすぐ比較を更新しました');
+    } else {
+      _toast('四隅を自動で合わせました。丸をつまんで微調整できます');
+    }
   }
 
   /// ImageProvider から ui.Image を取り出す。
