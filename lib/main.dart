@@ -23,7 +23,7 @@ class OverlayCompareApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '重ね合わせ比較',
+      title: '画像トレース',
       debugShowCheckedModeBanner: false,
       theme: buildAppTheme(),
       home: const _EntryGate(),

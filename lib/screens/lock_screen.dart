@@ -110,7 +110,7 @@ class _LockScreenState extends State<LockScreen> {
                         ),
                         const SizedBox(height: 32),
                         const Text(
-                          '重ね合わせ比較',
+                          '画像トレース',
                           style: TextStyle(
                             fontSize: 26,
                             fontWeight: FontWeight.w800,

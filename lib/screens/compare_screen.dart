@@ -329,7 +329,7 @@ class _CompareScreenState extends State<CompareScreen>
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('重ね合わせ比較'),
+        title: const Text('画像トレース'),
         actions: [
           IconButton(
             tooltip: _showGrid ? '補助線を消す' : '補助線を表示',

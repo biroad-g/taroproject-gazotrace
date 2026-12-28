@@ -1,11 +1,11 @@
 {
-  "name": "重ね合わせ比較",
-  "short_name": "重ね比較",
+  "name": "画像トレース",
+  "short_name": "画像トレース",
   "start_url": ".",
   "display": "standalone",
   "background_color": "#0175C2",
   "theme_color": "#0175C2",
-  "description": "古い絵と新しい絵を重ねて見比べる画像比較アプリ",
+  "description": "角度の違う写真や絵を重ねて重なりを確かめる画像トレースアプリ",
   "orientation": "portrait-primary",
   "prefer_related_applications": false,
   "icons": [
