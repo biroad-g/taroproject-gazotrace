@@ -182,17 +182,21 @@ Future<RegistrationResult?> registerOverlayImages(
     ];
     cands.add(invertHomography(_quadHomography(rotated, baseQuad)));
   }
+  // 特徴点が十分に噛み合えば、その解は「裏付けあり」として採用する。
+  var verified = false;
   try {
     final fm = await matchByFeatures(base, overlay, baseQuad: baseQuad);
-    if (fm != null && fm.inliers >= 8) {
-      cands.add(invertHomography(fm.homography));
+    if (fm != null) {
+      hInv = invertHomography(fm.homography);
+      verified = true;
+      refined = true;
     }
   } catch (_) {
     // 特徴点が取れない写真もある。その場合は四隅をたよりにする。
   }
 
-  // 候補を同じ物差し（一致率）で比べる
-  {
+  // 裏付けがないときは、四隅の候補を同じ物差し（一致率）で比べる
+  if (!verified) {
     final evB = await _grayFrom(base, 192);
     final evO = await _grayFrom(overlay, 192);
     if (evB != null && evO != null) {
@@ -245,7 +249,7 @@ Future<RegistrationResult?> registerOverlayImages(
       iters[s],
       strides[s],
       bQuad: bMask,
-      minShare: 0.08,
+      minShare: verified ? 0.02 : 0.08,
     );
     if (res != null) {
       hInv = res.$1;
@@ -257,8 +261,10 @@ Future<RegistrationResult?> registerOverlayImages(
   // 四隅がたよりにならない写真（拡大写真・角が画面外）に備えて、
   // 拡大率と向きの総当たりでもう一度探す。良いほうを採用する。
   try {
-    final alt = await _searchByScaleAndAngle(base, overlay,
-        bQuad: baseQuad.length == 4 ? baseQuad : null);
+    final alt = verified
+        ? null
+        : await _searchByScaleAndAngle(base, overlay,
+            bQuad: baseQuad.length == 4 ? baseQuad : null);
     if (alt != null) {
       final altH = alt.$1;
       final sc = alt.$2;

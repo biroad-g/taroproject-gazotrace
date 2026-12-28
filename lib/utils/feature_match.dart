@@ -17,14 +17,14 @@ class FeatureMatch {
   const FeatureMatch(this.homography, this.inliers);
 }
 
-/// 特徴点をたよりに 2 枚の写真の位置合わせを求める。
+/// 特徴点をたよりに 2 枚の写真の位置合わせを求める（SIFT 方式）。
 ///
-/// 紙の四隅は、拡大して撮るとはみ出してしまう。一方で「文字の角」「線の交差」
-/// といった特徴点は、拡大しても必ず写っている。ここでは
-///   1. 大きさを変えながら（ピラミッド）特徴点を拾い、
-///   2. その点のまわりを「拡大率に依らない正規化パッチ」にして比べ
-///   3. 対応点を RANSAC で選び直して射影変換を当てはめる
-/// という手順で、拡大・回転・遠近のずれに強い位置合わせを行う。
+/// 紙の四隅は、拡大して撮るとはみ出してしまう。一方で文字の点画は
+/// 拡大しても必ず写っている。そこで
+///   1. ぼかしの強さを少しずつ変えた画像の差（DoG）から、
+///      「位置」と「大きさ」を持つ特徴点を拾い、
+///   2. その大きさと向きに合わせた窓の勾配分布で点どうしを比べ、
+///   3. RANSAC で矛盾のない対応だけを残して射影変換を当てはめる。
 ///
 /// 対応点が足りなければ null を返す。
 Future<FeatureMatch?> matchByFeatures(
@@ -32,31 +32,31 @@ Future<FeatureMatch?> matchByFeatures(
   ui.Image overlay, {
   List<Offset>? baseQuad,
 }) async {
-  final b0 = await _grayImage(base, 480);
-  final o0 = await _grayImage(overlay, 480);
+  final b0 = await _grayImage(base, 640);
+  final o0 = await _grayImage(overlay, 640);
   if (b0 == null || o0 == null) return null;
 
-  // 名刺の四隅が分かっているときは、その内側だけで特徴点を拾う。
-  // 机の汚れや木目は「特徴点らしく」見えるくせに、重ね写真には
-  // 写っていないので、混ぜると誤対応だらけになってしまう。
-  List<_Keypoint> onlyInside(List<_Keypoint> ks, List<Offset>? quad) {
-    if (quad == null) return ks;
-    final out = <_Keypoint>[];
-    for (final k in ks) {
-      if (_insideQuadLocal(quad, k.x, k.y)) out.add(k);
-    }
-    return out;
-  }
-
-  final baseKeys = onlyInside(_collectKeypoints(b0), baseQuad);
-  final overlayKeys = _collectKeypoints(o0);
+  // 名刺の四隅が分かっているときは、その内側の点だけを使う。
+  // 机の汚れなどは重ね写真に写っていないので、誤対応のもとになる。
+  final baseKeys = _siftKeypoints(
+    b0,
+    keep: baseQuad == null
+        ? null
+        : (u, v) => _insideQuadLocal(baseQuad, u, v),
+  );
+  final overlayKeys = _siftKeypoints(o0);
   if (baseKeys.length < 12 || overlayKeys.length < 12) return null;
 
   final matches = _matchDescriptors(baseKeys, overlayKeys);
-  if (matches.length < 8) return null;
+  if (matches.length < _minInliers) return null;
 
   return _ransacHomography(matches);
 }
+
+const int _minInliers = 10;
+
+/// RANSAC で「当てはまる」とみなす距離（base の正規化座標）
+const double _inlierDist = 0.01;
 
 /// 凸四角形の内側かどうか（feature_match 内で使う簡易版）
 bool _insideQuadLocal(List<Offset> q, double u, double v) {
@@ -128,234 +128,263 @@ Future<_Img?> _grayImage(ui.Image src, int maxDim) async {
   return _Img(w, h, lum);
 }
 
-/// 1/n 倍に縮小する（双線形で読み、画素の格子に合わせる）。
-/// 2 倍刻みだと途中の大きさ（例: 5 倍）が段と段の中間に落ちて
-/// 一致しなくなるので、√2 刻みで細かく拾えるようにしてある。
-_Img _downsampleBy(_Img s, double ratio) {
-  final w = math.max(8, (s.w / ratio).round());
-  final h = math.max(8, (s.h / ratio).round());
-  final out = Float32List(w * h);
-  for (var y = 0; y < h; y++) {
-    final sy = (y + 0.5) * ratio - 0.5;
-    for (var x = 0; x < w; x++) {
-      final sx = (x + 0.5) * ratio - 0.5;
-      out[y * w + x] = s.sample(sx, sy);
-    }
-  }
-  return _Img(w, h, out);
-}
-
-Float32List _boxBlur(Float32List src, int w, int h, int r) {
-  if (r <= 0) return Float32List.fromList(src);
-  final tmp = Float32List(w * h);
-  final out = Float32List(w * h);
-  final rr = math.min(r, math.min(w, h) - 1);
-  for (var y = 0; y < h; y++) {
-    final row = y * w;
-    var sum = 0.0;
-    var cnt = 0;
-    for (var x = -rr; x <= rr; x++) {
-      sum += src[row + x.clamp(0, w - 1)];
-      cnt++;
-    }
-    for (var x = 0; x < w; x++) {
-      tmp[row + x] = sum / cnt;
-      sum += src[row + (x + rr + 1).clamp(0, w - 1)] -
-          src[row + (x - rr).clamp(0, w - 1)];
-    }
-  }
-  for (var x = 0; x < w; x++) {
-    var sum = 0.0;
-    var cnt = 0;
-    for (var y = -rr; y <= rr; y++) {
-      sum += tmp[y.clamp(0, h - 1) * w + x];
-      cnt++;
-    }
-    for (var y = 0; y < h; y++) {
-      out[y * w + x] = sum / cnt;
-      sum += tmp[(y + rr + 1).clamp(0, h - 1) * w + x] -
-          tmp[(y - rr).clamp(0, h - 1) * w + x];
-    }
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------- 特徴点
+// ---------------------------------------------------------------- 特徴点 (SIFT)
 
 class _Keypoint {
   /// 正規化座標 (0..1)
   final double x;
   final double y;
+  final double strength;
   final Float32List desc;
-  _Keypoint(this.x, this.y, this.desc);
+  _Keypoint(this.x, this.y, this.strength, this.desc);
 }
 
-/// 大きさを変えながら特徴点を拾い、それぞれに「拡大率に依らない」記述子を作る。
-List<_Keypoint> _collectKeypoints(_Img img) {
-  final all = <_Keypoint>[];
-  var level = img;
-  var factor = 1.0; // ピラミッドで何倍に縮んだか
+const int _intervals = 3;
+const double _sigma0 = 1.6;
+const int _maxKeys = 1500;
 
-  const step = 1.41421356; // √2 刻み
-  while (math.min(level.w, level.h) >= 48) {
-    all.addAll(_keypointsAtLevel(level, factor));
-    level = _downsampleBy(level, step);
-    factor *= step;
+_Img _gaussian(_Img s, double sigma) {
+  final r = math.max(1, (sigma * 3).ceil());
+  final k = Float64List(2 * r + 1);
+  var sum = 0.0;
+  for (var i = -r; i <= r; i++) {
+    k[i + r] = math.exp(-i * i / (2 * sigma * sigma));
+    sum += k[i + r];
   }
-  // 特徴の強い順に上位だけ残す
-  if (all.length > 420) {
-    all.sort((a, b) => _strength(b).compareTo(_strength(a)));
-    return all.sublist(0, 420);
+  for (var i = 0; i < k.length; i++) {
+    k[i] /= sum;
   }
-  return all;
-}
-
-double _strength(_Keypoint k) {
-  var v = 0.0;
-  for (final e in k.desc) {
-    v += e.abs();
-  }
-  return v;
-}
-
-List<_Keypoint> _keypointsAtLevel(_Img g, double factor) {
-  final w = g.w, h = g.h;
-  final n = w * h;
-  final gx = Float32List(n);
-  final gy = Float32List(n);
+  final w = s.w, h = s.h;
+  final tmp = Float32List(w * h);
+  final out = Float32List(w * h);
   for (var y = 0; y < h; y++) {
     for (var x = 0; x < w; x++) {
-      final xm = x > 0 ? x - 1 : x;
-      final xp = x < w - 1 ? x + 1 : x;
-      final ym = y > 0 ? y - 1 : y;
-      final yp = y < h - 1 ? y + 1 : y;
-      final i = y * w + x;
-      gx[i] = (g.at(xp, y) - g.at(xm, y)) * 0.5;
-      gy[i] = (g.at(x, yp) - g.at(x, ym)) * 0.5;
+      var v = 0.0;
+      for (var i = -r; i <= r; i++) {
+        final xx = x + i < 0 ? 0 : (x + i >= w ? w - 1 : x + i);
+        v += k[i + r] * s.d[y * w + xx];
+      }
+      tmp[y * w + x] = v;
     }
   }
-
-  // ミーン・シフト型の角らしさ（Harris の簡略版）
-  final ixx = Float32List(n);
-  final iyy = Float32List(n);
-  final ixy = Float32List(n);
-  for (var i = 0; i < n; i++) {
-    ixx[i] = gx[i] * gx[i];
-    iyy[i] = gy[i] * gy[i];
-    ixy[i] = gx[i] * gy[i];
+  for (var y = 0; y < h; y++) {
+    for (var i = -r; i <= r; i++) {
+      final yy = y + i < 0 ? 0 : (y + i >= h ? h - 1 : y + i);
+      final c = k[i + r];
+      for (var x = 0; x < w; x++) {
+        out[y * w + x] += c * tmp[yy * w + x];
+      }
+    }
   }
-  final sxx = _boxBlur(ixx, w, h, 2);
-  final syy = _boxBlur(iyy, w, h, 2);
-  final sxy = _boxBlur(ixy, w, h, 2);
+  return _Img(w, h, out);
+}
 
-  final resp = Float32List(n);
-  var maxResp = 0.0;
-  for (var i = 0; i < n; i++) {
-    final tr = sxx[i] + syy[i];
-    final det = sxx[i] * syy[i] - sxy[i] * sxy[i];
-    final v = tr > 1e-6 ? det / (tr + 1e-6) : 0.0;
-    resp[i] = v;
-    if (v > maxResp) maxResp = v;
+_Img _half(_Img s) {
+  final w = s.w ~/ 2, h = s.h ~/ 2;
+  final out = Float32List(w * h);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      out[y * w + x] = s.d[2 * y * s.w + 2 * x];
+    }
   }
-  if (maxResp <= 0) return const [];
+  return _Img(w, h, out);
+}
 
-  final thresh = maxResp * 0.02;
-  final mag = Float32List(n);
-  for (var i = 0; i < n; i++) {
-    mag[i] = math.sqrt(gx[i] * gx[i] + gy[i] * gy[i]);
-  }
-  final magBlur = _boxBlur(mag, w, h, 1);
-  final pad = 12;
+List<_Keypoint> _siftKeypoints(_Img img, {bool Function(double, double)? keep}) {
   final keys = <_Keypoint>[];
+  final unit = Float32List(img.d.length);
+  for (var i = 0; i < unit.length; i++) {
+    unit[i] = img.d[i] / 255.0;
+  }
+  // 撮影像はすでに 0.5 画素ほどぼけているとみなして足りない分をかける
+  var base = _gaussian(
+    _Img(img.w, img.h, unit),
+    math.sqrt(_sigma0 * _sigma0 - 0.25),
+  );
+  var octave = 1.0; // この段の 1 画素が元画像の何画素か
 
-  for (var y = pad; y < h - pad; y++) {
-    for (var x = pad; x < w - pad; x++) {
-      final i = y * w + x;
-      final v = resp[i];
-      if (v < thresh) continue;
-      // 3x3 の局所最大だけ残す
-      var isMax = true;
-      for (var dy = -2; dy <= 2 && isMax; dy++) {
-        for (var dx = -2; dx <= 2; dx++) {
-          if (dx == 0 && dy == 0) continue;
-          final j = (y + dy) * w + (x + dx);
-          if (resp[j] > v) {
-            isMax = false;
-            break;
+  while (math.min(base.w, base.h) >= 32) {
+    final g = <_Img>[base];
+    for (var i = 1; i < _intervals + 3; i++) {
+      final prev = _sigma0 * math.pow(2, (i - 1) / _intervals);
+      final next = _sigma0 * math.pow(2, i / _intervals);
+      g.add(_gaussian(g.last, math.sqrt(next * next - prev * prev)));
+    }
+    final w = base.w, h = base.h;
+    final dog = <Float32List>[];
+    for (var i = 0; i < g.length - 1; i++) {
+      final d = Float32List(w * h);
+      for (var p = 0; p < d.length; p++) {
+        d[p] = g[i + 1].d[p] - g[i].d[p];
+      }
+      dog.add(d);
+    }
+    for (var s = 1; s <= _intervals; s++) {
+      for (var y = 5; y < h - 5; y++) {
+        for (var x = 5; x < w - 5; x++) {
+          final i = y * w + x;
+          final v = dog[s][i];
+          if (v.abs() < 0.008) continue;
+          if (!_isExtremum(dog, s, i, w, v)) continue;
+
+          // 画素より細かい位置へ補正する
+          final d = dog[s];
+          final dx = (d[i + 1] - d[i - 1]) * 0.5;
+          final dy = (d[i + w] - d[i - w]) * 0.5;
+          final dxx = d[i + 1] + d[i - 1] - 2 * v;
+          final dyy = d[i + w] + d[i - w] - 2 * v;
+          final dxy =
+              (d[i + w + 1] - d[i + w - 1] - d[i - w + 1] + d[i - w - 1]) *
+                  0.25;
+          final det = dxx * dyy - dxy * dxy;
+          // 線の上の点（位置が定まらない）は捨てる
+          final tr = dxx + dyy;
+          if (det <= 0 || tr * tr / det >= 12.1) continue;
+          final ox = (-(dyy * dx - dxy * dy) / det).clamp(-0.6, 0.6);
+          final oy = (-(dxx * dy - dxy * dx) / det).clamp(-0.6, 0.6);
+
+          final u = ((x + ox) * octave + 0.5) / img.w;
+          final t = ((y + oy) * octave + 0.5) / img.h;
+          if (keep != null && !keep(u, t)) continue;
+
+          final sigma = _sigma0 * math.pow(2, s / _intervals).toDouble();
+          for (final angle in _orientations(g[s], x, y, sigma)) {
+            final desc = _describe(g[s], x + ox, y + oy, sigma, angle);
+            if (desc != null) keys.add(_Keypoint(u, t, v.abs(), desc));
           }
         }
       }
-      if (!isMax) continue;
-
-      final desc = _describe(magBlur, x, y, w, h);
-      if (desc == null) continue;
-      keys.add(_Keypoint((x + 0.5) / w, (y + 0.5) / h, desc));
     }
+    base = _half(g[_intervals]);
+    octave *= 2;
+  }
+  if (keys.length > _maxKeys) {
+    keys.sort((a, b) => b.strength.compareTo(a.strength));
+    return keys.sublist(0, _maxKeys);
   }
   return keys;
 }
 
-/// 特徴点のまわりを「向きをそろえた 10x10 の模様」にして表す。
-/// ピラミッドの各段で同じ大きさ（12 画素ぶん）で切り出すので、
-/// 拡大率が違っても同じ模様になり、比べられる。
-Float32List? _describe(Float32List mag, int cx, int cy, int w, int h) {
-  const radius = 11.0;
-  const grid = 10;
-  if (cx - radius < 1 || cy - radius < 1) return null;
-  if (cx + radius > w - 2 || cy + radius > h - 2) return null;
+bool _isExtremum(List<Float32List> dog, int s, int i, int w, double v) {
+  for (var ds = -1; ds <= 1; ds++) {
+    final d = dog[s + ds];
+    for (var dy = -w; dy <= w; dy += w) {
+      for (var dx = -1; dx <= 1; dx++) {
+        if (ds == 0 && dy == 0 && dx == 0) continue;
+        final n = d[i + dy + dx];
+        if (v > 0 ? n >= v : n <= v) return false;
+      }
+    }
+  }
+  return true;
+}
 
-  // 主たる向き（勾配の向きの最頻値）
+/// 点のまわりの勾配の向きから、主な向き（最大 2 つ程度）を求める。
+List<double> _orientations(_Img g, int cx, int cy, double sigma) {
+  final ws = 1.5 * sigma;
+  final r = (3 * ws).round();
   final hist = Float64List(36);
-  for (var dy = -10; dy <= 10; dy += 2) {
-    for (var dx = -10; dx <= 10; dx += 2) {
-      final x = cx + dx;
-      final y = cy + dy;
-      final i = y * w + x;
-      final gxv = mag[i + 1] - mag[i - 1];
-      final gyv = mag[i + w] - mag[i - w];
-      final a = math.atan2(gyv, gxv);
-      final b = ((a + math.pi) / (2 * math.pi) * 36).floor() % 36;
-      hist[b] += mag[i];
+  for (var dy = -r; dy <= r; dy++) {
+    for (var dx = -r; dx <= r; dx++) {
+      final x = cx + dx, y = cy + dy;
+      if (x < 1 || y < 1 || x >= g.w - 1 || y >= g.h - 1) continue;
+      final i = y * g.w + x;
+      final gx = g.d[i + 1] - g.d[i - 1];
+      final gy = g.d[i + g.w] - g.d[i - g.w];
+      final m = math.sqrt(gx * gx + gy * gy);
+      final b = (math.atan2(gy, gx) / (2 * math.pi) * 36).round() % 36;
+      hist[b] += m * math.exp(-(dx * dx + dy * dy) / (2 * ws * ws));
     }
   }
-  var bestBin = 0;
-  var bestVal = -1.0;
+  for (var it = 0; it < 4; it++) {
+    final c = Float64List.fromList(hist);
+    for (var i = 0; i < 36; i++) {
+      hist[i] = (c[(i + 35) % 36] + c[i] + c[(i + 1) % 36]) / 3;
+    }
+  }
+  var peak = 0.0;
+  for (final v in hist) {
+    if (v > peak) peak = v;
+  }
+  final out = <double>[];
   for (var i = 0; i < 36; i++) {
-    if (hist[i] > bestVal) {
-      bestVal = hist[i];
-      bestBin = i;
+    final l = hist[(i + 35) % 36], c = hist[i], n = hist[(i + 1) % 36];
+    if (c > l && c > n && c >= 0.8 * peak) {
+      final off = 0.5 * (l - n) / (l - 2 * c + n);
+      out.add((i + off) / 36 * 2 * math.pi);
     }
   }
-  final angle = (bestBin + 0.5) / 36 * 2 * math.pi - math.pi;
-  final ca = math.cos(angle);
-  final sa = math.sin(angle);
+  return out;
+}
 
-  final out = Float32List(grid * grid);
-  var mean = 0.0;
-  var k = 0;
-  for (var j = 0; j < grid; j++) {
-    final oy = (j / (grid - 1) * 2 - 1) * radius;
-    for (var i = 0; i < grid; i++) {
-      final ox = (i / (grid - 1) * 2 - 1) * radius;
-      final rx = ox * ca - oy * sa;
-      final ry = ox * sa + oy * ca;
-      final v = _bilinear(mag, w, h, cx + rx, cy + ry);
-      out[k++] = v;
-      mean += v;
+/// 4x4 の区画 × 8 方向の勾配分布（128 次元）。
+/// 窓の大きさと向きを特徴点に合わせるので、拡大や回転に左右されない。
+Float32List? _describe(
+  _Img g,
+  double px,
+  double py,
+  double sigma,
+  double angle,
+) {
+  final cell = 3.0 * sigma;
+  final r = (cell * 2.5 * math.sqrt2).round();
+  final ca = math.cos(angle), sa = math.sin(angle);
+  final out = Float32List(128);
+  final cx = px.round(), cy = py.round();
+
+  for (var dy = -r; dy <= r; dy++) {
+    for (var dx = -r; dx <= r; dx++) {
+      final x = cx + dx, y = cy + dy;
+      if (x < 1 || y < 1 || x >= g.w - 1 || y >= g.h - 1) continue;
+      final rx = (ca * (x - px) + sa * (y - py)) / cell;
+      final ry = (-sa * (x - px) + ca * (y - py)) / cell;
+      final bx = rx + 1.5, by = ry + 1.5;
+      if (bx <= -1 || bx >= 4 || by <= -1 || by >= 4) continue;
+      final i = y * g.w + x;
+      final gx = g.d[i + 1] - g.d[i - 1];
+      final gy = g.d[i + g.w] - g.d[i - g.w];
+      final m = math.sqrt(gx * gx + gy * gy) *
+          math.exp(-(rx * rx + ry * ry) / 8);
+      var bo = (math.atan2(gy, gx) - angle) / (2 * math.pi) * 8;
+      bo -= (bo / 8).floorToDouble() * 8;
+
+      final ix = bx.floor(), iy = by.floor(), io = bo.floor();
+      final fx = bx - ix, fy = by - iy, fo = bo - io;
+      for (var a = 0; a < 2; a++) {
+        final yy = iy + a;
+        if (yy < 0 || yy > 3) continue;
+        for (var b = 0; b < 2; b++) {
+          final xx = ix + b;
+          if (xx < 0 || xx > 3) continue;
+          final wxy = m * (a == 0 ? 1 - fy : fy) * (b == 0 ? 1 - fx : fx);
+          final at = (yy * 4 + xx) * 8;
+          out[at + io % 8] += wxy * (1 - fo);
+          out[at + (io + 1) % 8] += wxy * fo;
+        }
+      }
     }
   }
-  mean /= out.length;
-  var norm = 0.0;
-  for (var i = 0; i < out.length; i++) {
-    final d = out[i] - mean;
-    out[i] = d;
-    norm += d * d;
+
+  double normalize() {
+    var n = 0.0;
+    for (final v in out) {
+      n += v * v;
+    }
+    n = math.sqrt(n);
+    if (n > 1e-9) {
+      for (var i = 0; i < out.length; i++) {
+        out[i] /= n;
+      }
+    }
+    return n;
   }
-  if (norm < 1e-9) return null;
-  norm = math.sqrt(norm);
+
+  if (normalize() < 1e-9) return null;
+  // 照明の偏りで一部だけ大きくなった値を抑える
   for (var i = 0; i < out.length; i++) {
-    out[i] /= norm;
+    if (out[i] > 0.2) out[i] = 0.2;
   }
+  normalize();
   return out;
 }
 
@@ -366,18 +395,6 @@ Offset _applyH(List<double> h, Offset p) {
     (h[0] * p.dx + h[1] * p.dy + h[2]) / w,
     (h[3] * p.dx + h[4] * p.dy + h[5]) / w,
   );
-}
-
-double _bilinear(Float32List a, int w, int h, double x, double y) {
-  final x0 = x.floor();
-  final y0 = y.floor();
-  final fx = x - x0;
-  final fy = y - y0;
-  double at(int px, int py) => a[py.clamp(0, h - 1) * w + px.clamp(0, w - 1)];
-  return at(x0, y0) * (1 - fx) * (1 - fy) +
-      at(x0 + 1, y0) * fx * (1 - fy) +
-      at(x0, y0 + 1) * (1 - fx) * fy +
-      at(x0 + 1, y0 + 1) * fx * fy;
 }
 
 // ---------------------------------------------------------------- 対応付け
@@ -419,8 +436,8 @@ List<_Match> _matchDescriptors(
     }
     if (bestIdx < 0) continue;
     // 1番手と2番手に差がない＝あいまいなので使わない
-    if (best < 0.60) continue;
-    if (best - second < 0.06) continue;
+    //（単位ベクトルの距離の比が 0.85 未満のものだけ残す）
+    if (1 - best >= 0.7225 * (1 - second)) continue;
     final ok = overlayKeys[bestIdx];
     out.add(_Match(Offset(ok.x, ok.y), Offset(bk.x, bk.y), best));
   }
@@ -450,7 +467,7 @@ bool _isSaneHomography(List<double> h) {
     area += a.dx * b.dy - b.dx * a.dy;
   }
   area = area.abs() * 0.5;
-  if (!area.isFinite || area < 0.10) return false;
+  if (!area.isFinite || area < 0.02) return false;
   // 縦横とも、つぶれずにある程度の幅を持っているか
   var minX = double.infinity, maxX = -double.infinity;
   var minY = double.infinity, maxY = -double.infinity;
@@ -510,16 +527,16 @@ FeatureMatch? _ransacHomography(List<_Match> matches) {
       final p = _applyH(h, m.src);
       final dx = p.dx - m.dst.dx;
       final dy = p.dy - m.dst.dy;
-      if (dx * dx + dy * dy < 0.035 * 0.035) count++;
+      if (dx * dx + dy * dy < _inlierDist * _inlierDist) count++;
     }
     if (count <= bestCount) continue;
     if (!_isSaneHomography(h)) continue;
     bestCount = count;
     bestH = h;
-    if (count > 40) break;
+    if (count > 60) break;
   }
 
-  if (bestCount < 8) return null;
+  if (bestCount < _minInliers) return null;
 
   // 当てはまった点だけで当てはめ直す（精度を上げる）
   var h = bestH;
@@ -529,7 +546,7 @@ FeatureMatch? _ransacHomography(List<_Match> matches) {
       final p = _applyH(h, m.src);
       final dx = p.dx - m.dst.dx;
       final dy = p.dy - m.dst.dy;
-      if (dx * dx + dy * dy < 0.035 * 0.035) inl.add(m);
+      if (dx * dx + dy * dy < _inlierDist * _inlierDist) inl.add(m);
     }
     if (inl.length < 8) break;
     final refined = _solveHomography(inl);
@@ -537,14 +554,23 @@ FeatureMatch? _ransacHomography(List<_Match> matches) {
     h = refined;
   }
 
+  // 同じ場所の点は 1 つと数える（向き違いの重複や 1 点への集中を除く）
+  final srcSeen = <String>{};
+  final dstSeen = <String>{};
   var inCount = 0;
   for (final m in matches) {
     final p = _applyH(h, m.src);
     final dx = p.dx - m.dst.dx;
     final dy = p.dy - m.dst.dy;
-    if (dx * dx + dy * dy < 0.035 * 0.035) inCount++;
+    if (dx * dx + dy * dy >= _inlierDist * _inlierDist) continue;
+    final sk = '${(m.src.dx * 160).round()},${(m.src.dy * 160).round()}';
+    final dk = '${(m.dst.dx * 320).round()},${(m.dst.dy * 320).round()}';
+    if (srcSeen.contains(sk) || dstSeen.contains(dk)) continue;
+    srcSeen.add(sk);
+    dstSeen.add(dk);
+    inCount++;
   }
-  if (inCount < 8) return null;
+  if (inCount < _minInliers) return null;
   if (!_isSaneHomography(h)) return null;
   return FeatureMatch(h, inCount);
 }
