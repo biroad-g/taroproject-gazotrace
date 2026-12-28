@@ -169,52 +169,59 @@ Future<RegistrationResult?> registerOverlayImages(
   var refined = false;
   var residual = double.infinity;
 
-  // ★ まず「文字や絵の特徴点」で合わせてみる。
-  // 紙の四隅は拡大して撮るとはみ出すが、文字の角や線の交差は
-  // 拡大しても必ず写っているので、こちらのほうが粘り強い。
+  // ★ 出発点の候補を集める。
+  //   (1) 紙の四隅どうしの対応（4 通りの向き）
+  //   (2) 文字や絵の特徴点の対応
+  // どれが正解かは、実際に模様を重ねて測る「一致率」で決める。
+  // 先に決め打ちすると、せっかく当たっている特徴点の解を
+  // 四隅の解で上書きしてしまうので、必ず同じ土俵で比べる。
+  final cands = <List<double>>[hQuad];
+  for (var shift = 1; shift < 4; shift++) {
+    final rotated = [
+      for (var i = 0; i < 4; i++) overlayQuad[(i + shift) % 4],
+    ];
+    cands.add(invertHomography(_quadHomography(rotated, baseQuad)));
+  }
   try {
-    final fm = await matchByFeatures(base, overlay);
+    final fm = await matchByFeatures(base, overlay, baseQuad: baseQuad);
     if (fm != null && fm.inliers >= 8) {
-      hInv = invertHomography(fm.homography);
-      refined = true;
+      cands.add(invertHomography(fm.homography));
     }
   } catch (_) {
     // 特徴点が取れない写真もある。その場合は四隅をたよりにする。
   }
 
-  // 照合は「影や照明ムラを消した DoG 画像」で行う。
-  // ふつうの明るさのままだと、照明の違いが収束先を狂わせる。
-  // ここで 4 通りの向き（0/90/180/270度）を試して最も合うものを選ぶ。
-  final coarseB = await _grayFrom(base, 96);
-  final coarseO = await _grayFrom(overlay, 96);
-
-  if (coarseB != null && coarseO != null) {
-    final dogB = _bandPass(coarseB, 1, 4);
-    final dogO = _bandPass(coarseO, 1, 4);
-    List<double>? bestH;
-    var bestCorr = -2.0;
-    for (var shift = 0; shift < 4; shift++) {
-      final rotated = [
-        for (var i = 0; i < 4; i++) overlayQuad[(i + shift) % 4],
-      ];
-      var cand = invertHomography(_quadHomography(rotated, baseQuad));
-      // DoG どうしの相関が高いほど「同じ模様」なので、それを基準に選ぶ
-      var corr = _correlationDog(coarseB, dogB, coarseO, dogO, cand, 1);
-      if (shift != 0) corr *= 0.97; // 写真はふつう同じ向き。回転解は少し不利に
-      if (corr > bestCorr) {
-        bestCorr = corr;
-        bestH = cand;
+  // 候補を同じ物差し（一致率）で比べる
+  {
+    final evB = await _grayFrom(base, 192);
+    final evO = await _grayFrom(overlay, 192);
+    if (evB != null && evO != null) {
+      final ss = math.min(evB.w, evB.h);
+      final r1 = math.max(2, (ss * 0.008).round());
+      final r2 = math.max(4, (ss * 0.050).round());
+      final bBand = _bandPass(evB, r1, r2);
+      var bestCorr = -2.0;
+      List<double>? bestH;
+      for (final cand in cands) {
+        final sc = _scaleOf(cand, evB.w, evB.h, evO.w, evO.h);
+        final oBand = _bandPass(
+          evO,
+          math.max(1, (r1 * sc).round()),
+          math.max(2, (r2 * sc).round()),
+        );
+        final res = _correlate(evB, bBand, evO, oBand, cand, null, null, 1);
+        // ごくわずかしか重ならない当てずっぽうを選ばない
+        if (res.overlap < 0.04) continue;
+        if (res.corr > bestCorr) {
+          bestCorr = res.corr;
+          bestH = cand;
+        }
+      }
+      if (bestH != null) {
+        hInv = bestH;
+        refined = true;
       }
     }
-    // 四隅の対応がそのまま正しい場合もあるので、いいほうを採用する
-    final corrQuad = _correlationDog(coarseB, dogB, coarseO, dogO, hQuad, 1);
-    if (bestH != null && bestCorr > corrQuad) {
-      hInv = bestH;
-    } else if (corrQuad > 0) {
-      hInv = hQuad;
-      bestH = hQuad;
-    }
-    refined = true;
   }
 
   // 粗い解像度から順に詰めていく（最後に高解像度で追い込む）
@@ -649,63 +656,6 @@ Float32List _bandPass(_Gray g, int r1, int r2) {
   }
   _zeroMeanUnitVar(out);
   return out;
-}
-
-// ---------------------------------------------------------------- DoG で ECC
-
-/// DoG 画像どうしの正規化相互相関（向き・大まかな位置の候補を選ぶため）
-double _correlationDog(
-  _Gray b,
-  Float32List bDog,
-  _Gray o,
-  Float32List oDog,
-  List<double> h,
-  int stride,
-) {
-  var sumB = 0.0, sumO = 0.0, sumBB = 0.0, sumOO = 0.0, sumBO = 0.0;
-  var count = 0;
-  for (var j = 0; j < b.h; j += stride) {
-    final v = (j + 0.5) / b.h;
-    for (var i = 0; i < b.w; i += stride) {
-      final u = (i + 0.5) / b.w;
-      final ww = h[6] * u + h[7] * v + 1.0;
-      if (ww.abs() < 1e-9) continue;
-      final x = (h[0] * u + h[1] * v + h[2]) / ww;
-      final y = (h[3] * u + h[4] * v + h[5]) / ww;
-      if (x < 0 || x > 1 || y < 0 || y > 1) continue;
-      final ox = x * o.w - 0.5;
-      final oy = y * o.h - 0.5;
-      final x0 = ox.floor();
-      final y0 = oy.floor();
-      if (x0 < 0 || y0 < 0 || x0 + 1 >= o.w || y0 + 1 >= o.h) continue;
-      final fx = ox - x0;
-      final fy = oy - y0;
-      final i00 = y0 * o.w + x0;
-      final i10 = i00 + 1;
-      final i01 = i00 + o.w;
-      final i11 = i01 + 1;
-      final ov = oDog[i00] * (1 - fx) * (1 - fy) +
-          oDog[i10] * fx * (1 - fy) +
-          oDog[i01] * (1 - fx) * fy +
-          oDog[i11] * fx * fy;
-      final bv = bDog[j * b.w + i];
-      sumB += bv;
-      sumO += ov;
-      sumBB += bv * bv;
-      sumOO += ov * ov;
-      sumBO += bv * ov;
-      count++;
-    }
-  }
-  if (count < 200) return -1;
-  final n = count.toDouble();
-  final meanB = sumB / n;
-  final meanO = sumO / n;
-  final varB = sumBB / n - meanB * meanB;
-  final varO = sumOO / n - meanO * meanO;
-  final cov = sumBO / n - meanB * meanO;
-  final denom = math.sqrt(math.max(varB, 0) * math.max(varO, 0));
-  return denom > 1e-9 ? cov / denom : 0.0;
 }
 
 // ---------------------------------------------------------------- 内部実装

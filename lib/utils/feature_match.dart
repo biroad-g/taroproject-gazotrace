@@ -27,12 +27,28 @@ class FeatureMatch {
 /// という手順で、拡大・回転・遠近のずれに強い位置合わせを行う。
 ///
 /// 対応点が足りなければ null を返す。
-Future<FeatureMatch?> matchByFeatures(ui.Image base, ui.Image overlay) async {
+Future<FeatureMatch?> matchByFeatures(
+  ui.Image base,
+  ui.Image overlay, {
+  List<Offset>? baseQuad,
+}) async {
   final b0 = await _grayImage(base, 480);
   final o0 = await _grayImage(overlay, 480);
   if (b0 == null || o0 == null) return null;
 
-  final baseKeys = _collectKeypoints(b0);
+  // 名刺の四隅が分かっているときは、その内側だけで特徴点を拾う。
+  // 机の汚れや木目は「特徴点らしく」見えるくせに、重ね写真には
+  // 写っていないので、混ぜると誤対応だらけになってしまう。
+  List<_Keypoint> onlyInside(List<_Keypoint> ks, List<Offset>? quad) {
+    if (quad == null) return ks;
+    final out = <_Keypoint>[];
+    for (final k in ks) {
+      if (_insideQuadLocal(quad, k.x, k.y)) out.add(k);
+    }
+    return out;
+  }
+
+  final baseKeys = onlyInside(_collectKeypoints(b0), baseQuad);
   final overlayKeys = _collectKeypoints(o0);
   if (baseKeys.length < 12 || overlayKeys.length < 12) return null;
 
@@ -40,6 +56,21 @@ Future<FeatureMatch?> matchByFeatures(ui.Image base, ui.Image overlay) async {
   if (matches.length < 8) return null;
 
   return _ransacHomography(matches);
+}
+
+/// 凸四角形の内側かどうか（feature_match 内で使う簡易版）
+bool _insideQuadLocal(List<Offset> q, double u, double v) {
+  if (q.length != 4) return true;
+  var pos = 0;
+  var neg = 0;
+  for (var i = 0; i < 4; i++) {
+    final a = q[i];
+    final c = q[(i + 1) % 4];
+    final cross = (c.dx - a.dx) * (v - a.dy) - (c.dy - a.dy) * (u - a.dx);
+    if (cross > 0) pos++;
+    if (cross < 0) neg++;
+  }
+  return pos == 0 || neg == 0;
 }
 
 // ---------------------------------------------------------------- グレー画像
@@ -97,19 +128,18 @@ Future<_Img?> _grayImage(ui.Image src, int maxDim) async {
   return _Img(w, h, lum);
 }
 
-_Img _downsample(_Img s) {
-  final w = math.max(8, s.w ~/ 2);
-  final h = math.max(8, s.h ~/ 2);
+/// 1/n 倍に縮小する（双線形で読み、画素の格子に合わせる）。
+/// 2 倍刻みだと途中の大きさ（例: 5 倍）が段と段の中間に落ちて
+/// 一致しなくなるので、√2 刻みで細かく拾えるようにしてある。
+_Img _downsampleBy(_Img s, double ratio) {
+  final w = math.max(8, (s.w / ratio).round());
+  final h = math.max(8, (s.h / ratio).round());
   final out = Float32List(w * h);
   for (var y = 0; y < h; y++) {
+    final sy = (y + 0.5) * ratio - 0.5;
     for (var x = 0; x < w; x++) {
-      final sx = x * 2;
-      final sy = y * 2;
-      out[y * w + x] = (s.at(sx, sy) +
-              s.at(sx + 1, sy) +
-              s.at(sx, sy + 1) +
-              s.at(sx + 1, sy + 1)) /
-          4.0;
+      final sx = (x + 0.5) * ratio - 0.5;
+      out[y * w + x] = s.sample(sx, sy);
     }
   }
   return _Img(w, h, out);
@@ -166,10 +196,11 @@ List<_Keypoint> _collectKeypoints(_Img img) {
   var level = img;
   var factor = 1.0; // ピラミッドで何倍に縮んだか
 
-  while (math.min(level.w, level.h) >= 56) {
+  const step = 1.41421356; // √2 刻み
+  while (math.min(level.w, level.h) >= 48) {
     all.addAll(_keypointsAtLevel(level, factor));
-    level = _downsample(level);
-    factor *= 2.0;
+    level = _downsampleBy(level, step);
+    factor *= step;
   }
   // 特徴の強い順に上位だけ残す
   if (all.length > 420) {
@@ -354,7 +385,10 @@ double _bilinear(Float32List a, int w, int h, double x, double y) {
 class _Match {
   final Offset src; // overlay 上の点
   final Offset dst; // base 上の点
-  _Match(this.src, this.dst);
+
+  /// 記述子の似具合（1 が完全一致）。RANSAC で引く順番に使う。
+  final double score;
+  _Match(this.src, this.dst, this.score);
 }
 
 List<_Match> _matchDescriptors(
@@ -388,23 +422,82 @@ List<_Match> _matchDescriptors(
     if (best < 0.60) continue;
     if (best - second < 0.06) continue;
     final ok = overlayKeys[bestIdx];
-    out.add(_Match(Offset(ok.x, ok.y), Offset(bk.x, bk.y)));
+    out.add(_Match(Offset(ok.x, ok.y), Offset(bk.x, bk.y), best));
   }
+  // 似具合の良い順に並べ替える（あいまいな対応を後ろへ）
+  out.sort((a, b) => b.score.compareTo(a.score));
   return out;
 }
 
 // ---------------------------------------------------------------- RANSAC
+
+/// 「紙全体がまともな四角形に写るか」を確かめる。
+///
+/// 数学的に行列が作れても、4 点がぜんぶ同じ所に潰れる解など、
+/// 絵にならない当てはまりは RANSAC で高得点になってしまう。
+/// そんな解を採用しないための検査。
+bool _isSaneHomography(List<double> h) {
+  final p = [
+    _applyH(h, const Offset(0, 0)),
+    _applyH(h, const Offset(1, 0)),
+    _applyH(h, const Offset(1, 1)),
+    _applyH(h, const Offset(0, 1)),
+  ];
+  var area = 0.0;
+  for (var i = 0; i < 4; i++) {
+    final a = p[i];
+    final b = p[(i + 1) % 4];
+    area += a.dx * b.dy - b.dx * a.dy;
+  }
+  area = area.abs() * 0.5;
+  if (!area.isFinite || area < 0.10) return false;
+  // 縦横とも、つぶれずにある程度の幅を持っているか
+  var minX = double.infinity, maxX = -double.infinity;
+  var minY = double.infinity, maxY = -double.infinity;
+  for (final q in p) {
+    minX = math.min(minX, q.dx);
+    maxX = math.max(maxX, q.dx);
+    minY = math.min(minY, q.dy);
+    maxY = math.max(maxY, q.dy);
+  }
+  if (maxX - minX < 0.15 || maxY - minY < 0.15) return false;
+  // 4 点が同じ向きに（反転せず）回っているか
+  var pos = 0, neg = 0;
+  for (var i = 0; i < 4; i++) {
+    final a = p[i];
+    final b = p[(i + 1) % 4];
+    final c = p[(i + 2) % 4];
+    final cross = (b.dx - a.dx) * (c.dy - b.dy) - (b.dy - a.dy) * (c.dx - b.dx);
+    if (cross > 1e-9) pos++;
+    if (cross < -1e-9) neg++;
+  }
+  return pos == 4 || neg == 4;
+}
 
 FeatureMatch? _ransacHomography(List<_Match> matches) {
   final rnd = math.Random(20240918);
   var bestH = <double>[];
   var bestCount = 0;
 
-  for (var iter = 0; iter < 4000; iter++) {
-    final idx = <int>{};
-    while (idx.length < 4) {
-      idx.add(rnd.nextInt(matches.length));
+  final n = matches.length;
+  // 対応点は「似具合の良い順」に並んでいる。
+  // 正解の対応は数が少ないので、上位を重点的に引いて当たりを増やす。
+  int pick() {
+    if (rnd.nextDouble() < 0.75) {
+      final top = math.max(4, (n * 0.45).ceil()).clamp(4, n);
+      return rnd.nextInt(top);
     }
+    return rnd.nextInt(n);
+  }
+
+  for (var iter = 0; iter < 20000; iter++) {
+    final idx = <int>{};
+    var guard = 0;
+    while (idx.length < 4 && guard < 64) {
+      idx.add(pick());
+      guard++;
+    }
+    if (idx.length < 4) continue;
     final list = idx.toList();
     final src = [for (final i in list) matches[i].src];
     final dst = [for (final i in list) matches[i].dst];
@@ -419,11 +512,11 @@ FeatureMatch? _ransacHomography(List<_Match> matches) {
       final dy = p.dy - m.dst.dy;
       if (dx * dx + dy * dy < 0.035 * 0.035) count++;
     }
-    if (count > bestCount) {
-      bestCount = count;
-      bestH = h;
-      if (count > 40) break;
-    }
+    if (count <= bestCount) continue;
+    if (!_isSaneHomography(h)) continue;
+    bestCount = count;
+    bestH = h;
+    if (count > 40) break;
   }
 
   if (bestCount < 8) return null;
@@ -452,6 +545,7 @@ FeatureMatch? _ransacHomography(List<_Match> matches) {
     if (dx * dx + dy * dy < 0.035 * 0.035) inCount++;
   }
   if (inCount < 8) return null;
+  if (!_isSaneHomography(h)) return null;
   return FeatureMatch(h, inCount);
 }
 
@@ -505,21 +599,4 @@ List<double>? _solveHomography(List<_Match> matches) {
   final sol = solveLinearSystem(sys, 8);
   if (sol.any((v) => !v.isFinite)) return null;
   return [...sol, 1.0];
-}
-
-/// 診断用：特徴点の数
-Future<int> debugKeypointCount(ui.Image img) async {
-  final g = await _grayImage(img, 480);
-  if (g == null) return -1;
-  return _collectKeypoints(g).length;
-}
-
-/// 診断用：対応点の数
-Future<int> debugMatchCount(ui.Image a, ui.Image b) async {
-  final ga = await _grayImage(a, 480);
-  final gb = await _grayImage(b, 480);
-  if (ga == null || gb == null) return -1;
-  final ka = _collectKeypoints(ga);
-  final kb = _collectKeypoints(gb);
-  return _matchDescriptors(ka, kb).length;
 }
