@@ -58,6 +58,13 @@ class _CompareScreenState extends State<CompareScreen>
   bool _autoRegistered = false; // 自動照合の結果を適用中（四隅ハンドルを出さない）
   Size _canvasSize = Size.zero;
 
+  // ---- 微調整（重ね画像を上下左右にわずかずつ動かす）----
+  // 歩幅はキャンバスの短辺に対する割合。端末の大きさが変わっても
+  // 「少しずつ」の体感が変わらないようにしている。
+  static const List<double> _nudgeSteps = [0.0015, 0.005, 0.015];
+  static const List<String> _nudgeLabels = ['こまか', 'ふつう', 'おおき'];
+  int _nudgeStepIndex = 1;
+
   // ---- 表示コントロール ----
   double _opacity = 0.55;
   bool _showOverlay = true;
@@ -249,6 +256,24 @@ class _CompareScreenState extends State<CompareScreen>
     _startRotation = _rotation;
     _startOffset = _offset;
     _scheduleScore();
+  }
+
+  /// 重ね画像を画面の上下左右へ、1 歩だけ動かす。
+  /// 向き（回転）や拡大率に関係なく、見たままの方向へ動く。
+  void _nudge(Offset dir) {
+    if (_canvasSize == Size.zero) return;
+    final step = _canvasSize.shortestSide * _nudgeSteps[_nudgeStepIndex];
+    setState(() {
+      _offset = _offset + dir * step;
+    });
+    _scheduleScore();
+  }
+
+  void _resetNudge() {
+    if (_offset == Offset.zero) return;
+    setState(() => _offset = Offset.zero);
+    _scheduleScore();
+    _toast('ずらした分を戻しました');
   }
 
   // ---------- 四隅補正 ----------
@@ -771,10 +796,14 @@ class _CompareScreenState extends State<CompareScreen>
                               : _rectifyMode
                                   ? 'まっすぐ比較'
                                   : _quadMode
-                                      ? '四隅補正'
-                                      : _autoRegistered
-                                          ? '自動照合'
-                                          : '重ね合わせ',
+                              ? '四隅補正'
+                              : _autoRegistered
+                                          ? (_offset == Offset.zero
+                                              ? '自動照合'
+                                              : '自動照合＋微調整')
+                                          : (_offset == Offset.zero
+                                              ? '重ね合わせ'
+                                              : '微調整'),
                         ),
                         const SizedBox(height: 6),
                         if (_baseImage != null && _overlayImage != null)
@@ -1163,6 +1192,9 @@ class _CompareScreenState extends State<CompareScreen>
             ],
           ),
           const SizedBox(height: 8),
+          // 微調整（上下左右に少しずつずらす）
+          if (_overlayImage != null) _buildNudgeRow(),
+          const SizedBox(height: 8),
           // 押している間だけ基準画像を表示するボタン
           GestureDetector(
             onTapDown: (_) => setState(() => _peekingBase = true),
@@ -1196,6 +1228,110 @@ class _CompareScreenState extends State<CompareScreen>
           ),
         ],
       ),
+    );
+  }
+
+  /// 重ね画像を上下左右にわずかずつ動かすボタン列
+  Widget _buildNudgeRow() {
+    final busy = _baseImage == null;
+    return Row(
+      children: [
+        _NudgeButton(
+          icon: Icons.keyboard_arrow_left_rounded,
+          label: '左へずらす',
+          onStep: busy ? null : () => _nudge(const Offset(-1, 0)),
+        ),
+        const SizedBox(width: 4),
+        _NudgeButton(
+          icon: Icons.keyboard_arrow_right_rounded,
+          label: '右へずらす',
+          onStep: busy ? null : () => _nudge(const Offset(1, 0)),
+        ),
+        const SizedBox(width: 14),
+        _NudgeButton(
+          icon: Icons.keyboard_arrow_up_rounded,
+          label: '上へずらす',
+          onStep: busy ? null : () => _nudge(const Offset(0, -1)),
+        ),
+        const SizedBox(width: 4),
+        _NudgeButton(
+          icon: Icons.keyboard_arrow_down_rounded,
+          label: '下へずらす',
+          onStep: busy ? null : () => _nudge(const Offset(0, 1)),
+        ),
+        const Spacer(),
+        // 1タップの歩幅（タップで こまか→ふつう→おおき と切り替え）
+        Semantics(
+          button: true,
+          label: '1タップでずらす幅を切り替える',
+          child: GestureDetector(
+            onTap: () => setState(() {
+              _nudgeStepIndex = (_nudgeStepIndex + 1) % _nudgeSteps.length;
+            }),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+              decoration: BoxDecoration(
+                color: AppColors.washi,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppColors.washiDark),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    '歩幅',
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      color: AppColors.inkSoft,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    _nudgeLabels[_nudgeStepIndex],
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+        // ずらした分を 0 に戻す
+        Semantics(
+          button: true,
+          label: 'ずらした分を戻す',
+          child: GestureDetector(
+            onTap: busy ? null : _resetNudge,
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: _offset == Offset.zero
+                    ? AppColors.washi
+                    : AppColors.crimson.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _offset == Offset.zero
+                      ? AppColors.washiDark
+                      : AppColors.crimson.withValues(alpha: 0.35),
+                ),
+              ),
+              child: Icon(
+                Icons.filter_center_focus_rounded,
+                size: 17,
+                color: _offset == Offset.zero
+                    ? AppColors.inkSoft
+                    : AppColors.crimson,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1315,6 +1451,84 @@ class _QuadOutlinePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _QuadOutlinePainter oldDelegate) =>
       oldDelegate.points != points;
+}
+
+/// 微調整の矢印ボタン。押している間は少しずつ続けて動かす。
+class _NudgeButton extends StatefulWidget {
+  const _NudgeButton({
+    required this.icon,
+    required this.label,
+    required this.onStep,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onStep;
+
+  @override
+  State<_NudgeButton> createState() => _NudgeButtonState();
+}
+
+class _NudgeButtonState extends State<_NudgeButton> {
+  Timer? _delay;
+  Timer? _repeat;
+  bool _pressed = false;
+
+  void _stop() {
+    _delay?.cancel();
+    _repeat?.cancel();
+    _delay = null;
+    _repeat = null;
+    if (_pressed && mounted) setState(() => _pressed = false);
+  }
+
+  @override
+  void dispose() {
+    _delay?.cancel();
+    _repeat?.cancel();
+    super.dispose();
+  }
+
+  void _down(PointerDownEvent _) {
+    final step = widget.onStep;
+    if (step == null) return;
+    HapticFeedback.selectionClick();
+    step();
+    setState(() => _pressed = true);
+    _delay = Timer(const Duration(milliseconds: 420), () {
+      _repeat = Timer.periodic(const Duration(milliseconds: 90), (_) => step());
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onStep != null;
+    return Semantics(
+      button: true,
+      label: widget.label,
+      child: Listener(
+        onPointerDown: _down,
+        onPointerUp: (_) => _stop(),
+        onPointerCancel: (_) => _stop(),
+        child: Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: _pressed
+                ? AppColors.ink.withValues(alpha: 0.14)
+                : AppColors.washi,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.washiDark),
+          ),
+          child: Icon(
+            widget.icon,
+            size: 20,
+            color: enabled ? AppColors.ink : AppColors.inkSoft,
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// 四隅補正のボタン
