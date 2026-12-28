@@ -259,8 +259,8 @@ Future<RegistrationResult?> registerOverlayImages(
       final oo = await _grayFrom(overlay, 384);
       if (bb != null && oo != null) {
         final ss = math.min(bb.w, bb.h);
-        final q1 = math.max(2, (ss * 0.013).round());
-        final q2 = math.max(8, (ss * 0.083).round());
+        final q1 = math.max(2, (ss * 0.008).round());
+        final q2 = math.max(4, (ss * 0.050).round());
         final maskQ = baseQuad.length == 4 ? _shrinkQuad(baseQuad, 0.04) : null;
         final bB = _bandPass(bb, q1, q2);
         final sco = _scaleOf(hInv, bb.w, bb.h, oo.w, oo.h);
@@ -317,8 +317,8 @@ Future<(List<double>, double)?> _searchByScaleAndAngle(
   if (b == null || o == null) return null;
 
   final shortSide = math.min(b.w, b.h);
-  final r1 = math.max(2, (shortSide * 0.013).round());
-  final r2 = math.max(8, (shortSide * 0.083).round());
+  final r1 = math.max(2, (shortSide * 0.008).round());
+  final r2 = math.max(4, (shortSide * 0.050).round());
   final bBand = _bandPass(b, r1, r2);
   final mask = bQuad == null ? null : _shrinkQuad(bQuad, 0.04);
 
@@ -390,8 +390,8 @@ Future<(List<double>, double)?> _searchByScaleAndAngle(
     final fo = await _grayFrom(overlay, 384);
     if (fb == null || fo == null) continue;
     final sf = math.min(fb.w, fb.h);
-    final fr1 = math.max(2, (sf * 0.013).round());
-    final fr2 = math.max(8, (sf * 0.083).round());
+    final fr1 = math.max(2, (sf * 0.008).round());
+    final fr2 = math.max(4, (sf * 0.050).round());
     final fbBand = _bandPass(fb, fr1, fr2);
     final sc = _scaleOf(h, fb.w, fb.h, fo.w, fo.h);
     final foBand = _bandPass(
@@ -434,8 +434,8 @@ Future<MatchScore> computeMatchScore(
   // 帯域の幅は「文字の大きさ」に合わせて決める。狭すぎると
   // 指先ほどのわずかなずれで数値が落ちてしまうので、少し広めに取る。
   final shortSide = math.min(b.w, b.h);
-  final r1 = math.max(2, (shortSide * 0.013).round());
-  final r2 = math.max(8, (shortSide * 0.083).round());
+  final r1 = math.max(2, (shortSide * 0.008).round());
+  final r2 = math.max(4, (shortSide * 0.050).round());
   final bBand = _bandPass(b, r1, r2);
 
   final hInv = invertHomography(h);
@@ -795,8 +795,8 @@ Future<_Gray?> _grayFrom(ui.Image src, int maxDim) async {
   double minShare = 0.0,
 }) {
   final shortSide = math.min(b.w, b.h);
-  final r1 = math.max(2, (shortSide * 0.013).round());
-  final r2 = math.max(8, (shortSide * 0.083).round());
+  final r1 = math.max(2, (shortSide * 0.008).round());
+  final r2 = math.max(4, (shortSide * 0.050).round());
   final bBand = _bandPass(b, r1, r2);
 
   // 拡大率に応じて重ね画像の帯域を太くする。
