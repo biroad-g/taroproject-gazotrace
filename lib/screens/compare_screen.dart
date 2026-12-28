@@ -64,6 +64,11 @@ class _CompareScreenState extends State<CompareScreen>
   bool _peekingBase = false;
   bool _registering = false; // 自動照合の実行中
 
+  // ---- 一致率 ----
+  MatchScore? _matchScore; // 正規化相互相関による一致率
+  bool _scoring = false;
+  Timer? _scoreTimer; // 操作が落ち着いたら再計算する
+
   // ライフサイクル（バックグラウンド→復帰で再ロック）
   bool _needsRelock = false;
 
@@ -78,6 +83,7 @@ class _CompareScreenState extends State<CompareScreen>
 
   @override
   void dispose() {
+    _scoreTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -197,6 +203,7 @@ class _CompareScreenState extends State<CompareScreen>
     _dstQuadNorm = null;
     _baseQuadNorm = null;
     _overlayQuadNorm = null;
+    _matchScore = null;
   }
 
   void _resetAllTransform({bool silent = false}) {
@@ -215,6 +222,7 @@ class _CompareScreenState extends State<CompareScreen>
       apply();
     } else {
       setState(apply);
+      _scheduleScore();
       _toast('位置・拡大率・回転・四隅補正をリセットしました');
     }
   }
@@ -239,6 +247,7 @@ class _CompareScreenState extends State<CompareScreen>
     _startScale = _scale;
     _startRotation = _rotation;
     _startOffset = _offset;
+    _scheduleScore();
   }
 
   // ---------- 四隅補正 ----------
@@ -305,6 +314,7 @@ class _CompareScreenState extends State<CompareScreen>
     } else {
       _toast('四隅を自動で合わせました。丸をつまんで微調整できます');
     }
+    _scheduleScore();
   }
 
   /// 画像の明暗パターンを直接照合して、重ね画像を基準画像に自動で合わせる。
@@ -391,6 +401,7 @@ class _CompareScreenState extends State<CompareScreen>
         _showOverlay = true;
         _opacity = _opacity < 0.05 ? 0.55 : _opacity;
       });
+      _scheduleScore();
 
       if (announce) {
         _toast(result.refined
@@ -401,6 +412,112 @@ class _CompareScreenState extends State<CompareScreen>
       if (kDebugMode) debugPrint('auto register failed: $e');
       if (mounted) setState(() => _registering = false);
       _toast('自動照合できませんでした。「四隅」で手動調整してください');
+    }
+  }
+
+  // ---------- 一致率（正規化相互相関） ----------
+
+  /// 操作が落ち着いてから一致率を計算し直す（ドラッグ中に毎回計算しない）
+  void _scheduleScore() {
+    _scoreTimer?.cancel();
+    _scoreTimer = Timer(const Duration(milliseconds: 280), () {
+      if (mounted) _recomputeScore();
+    });
+  }
+
+  Matrix4 _rectAffine(Rect r) {
+    final m = Matrix4.identity();
+    m.setEntry(0, 0, r.width);
+    m.setEntry(1, 1, r.height);
+    m.setEntry(0, 3, r.left);
+    m.setEntry(1, 3, r.top);
+    return m;
+  }
+
+  /// 「重ね画像の正規化座標 → 基準画像の正規化座標」の射影変換を求める。
+  /// 画面の描画と同じ順番で行列を掛け合わせている。
+  List<double>? _effectiveHomography() {
+    if (_canvasSize == Size.zero) return null;
+    final overlayRect = containRect(_overlayPixelSize, _canvasSize);
+    final baseRect = containRect(_basePixelSize, _canvasSize);
+
+    // 重ね画像：正規化 → キャンバス
+    var h = _rectAffine(overlayRect);
+
+    // 四隅補正／自動照合の射影変換（キャンバス座標どうし）
+    if ((_quadMode || _autoRegistered) &&
+        _srcQuadNorm != null &&
+        _dstQuadNorm != null &&
+        !_rectifyMode) {
+      final src = _srcQuadNorm!
+          .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+          .toList();
+      final dst = _dstQuadNorm!
+          .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+          .toList();
+      h = homographyFromQuad(src, dst)..multiply(h);
+    }
+
+    // ジェスチャ（中心基準の拡大・回転・移動）
+    final c = _canvasSize.center(Offset.zero);
+    final pre = Matrix4.translationValues(c.dx, c.dy, 0);
+    final post = Matrix4.translationValues(-c.dx, -c.dy, 0);
+    final gesture = pre..multiply(_buildMatrix())..multiply(post);
+    h = gesture..multiply(h);
+
+    // 基準画像：まだキャンバス座標なので、正規化座標へ戻す
+    if (_rectifyMode) {
+      final target = _canonicalRect();
+      final dstQuad = _baseQuadNorm ?? _dstQuadNorm;
+      if (target != null && dstQuad != null) {
+        final src = dstQuad
+            .map((n) =>
+                Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
+            .toList();
+        final dst = [
+          target.topLeft,
+          target.topRight,
+          target.bottomRight,
+          target.bottomLeft,
+        ];
+        h = homographyFromQuad(src, dst)..multiply(h);
+      }
+    }
+    h = _rectAffine(baseRect)..invert()..multiply(h);
+
+    final m = h.storage;
+    final list = <double>[
+      m[0], m[4], m[12],
+      m[1], m[5], m[13],
+      m[3], m[7], m[15],
+    ];
+    final s = list[8];
+    if (s.abs() < 1e-12) return null;
+    return [for (final v in list) v / s];
+  }
+
+  Future<void> _recomputeScore() async {
+    if (_baseImage == null || _overlayImage == null) return;
+    if (_basePixelSize == Size.zero || _overlayPixelSize == Size.zero) return;
+    if (_scoring || _registering) return;
+
+    final h = _effectiveHomography();
+    if (h == null) return;
+
+    setState(() => _scoring = true);
+    try {
+      final baseNative = await _decodeNative(_baseImage);
+      final overlayNative = await _decodeNative(_overlayImage);
+      if (baseNative == null || overlayNative == null) return;
+      final score = await computeMatchScore(baseNative, overlayNative, h);
+      if (!mounted) return;
+      setState(() {
+        _matchScore = score;
+        _scoring = false;
+      });
+    } catch (e) {
+      if (kDebugMode) debugPrint('score failed: $e');
+      if (mounted) setState(() => _scoring = false);
     }
   }
 
@@ -442,6 +559,7 @@ class _CompareScreenState extends State<CompareScreen>
         _overlayQuadNorm = quad;
       }
     });
+    _scheduleScore();
   }
 
   // ---------- ビルド ----------
@@ -619,16 +737,28 @@ class _CompareScreenState extends State<CompareScreen>
                   Positioned(
                     left: 12,
                     top: 12,
-                    child: _StatusChip(
-                      presenting: _peekingBase || !_showOverlay
-                          ? '基準のみ'
-                          : _rectifyMode
-                              ? 'まっすぐ比較 ${(_opacity * 100).round()}%'
-                              : _quadMode
-                                  ? '四隅補正 ${(_opacity * 100).round()}%'
-                                  : _autoRegistered
-                                      ? '自動照合 ${(_opacity * 100).round()}%'
-                                      : '重ね合わせ ${(_opacity * 100).round()}%',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _StatusChip(
+                          presenting: _peekingBase || !_showOverlay
+                              ? '基準のみ'
+                              : _rectifyMode
+                                  ? 'まっすぐ比較'
+                                  : _quadMode
+                                      ? '四隅補正'
+                                      : _autoRegistered
+                                          ? '自動照合'
+                                          : '重ね合わせ',
+                        ),
+                        const SizedBox(height: 6),
+                        if (_baseImage != null && _overlayImage != null)
+                          _MatchChip(
+                            percent: _matchScore?.percent,
+                            reliable: _matchScore?.reliable ?? false,
+                            busy: _scoring || _registering,
+                          ),
+                      ],
                     ),
                   ),
 
@@ -980,6 +1110,7 @@ class _CompareScreenState extends State<CompareScreen>
                     _toast(_rectifyMode
                         ? '両方の写真を正面に補正して重ねました'
                         : 'まっすぐ比較を解除しました');
+                    _scheduleScore();
                   },
                 ),
               ),
@@ -991,14 +1122,17 @@ class _CompareScreenState extends State<CompareScreen>
                       : Icons.crop_free_rounded,
                   label: _quadMode ? '四隅 手動ON' : '四隅 手動OFF',
                   filled: false,
-                  onTap: () => setState(() {
-                    _quadMode = !_quadMode;
-                    if (_quadMode) {
-                      _rectifyMode = false;
-                      _autoRegistered = false;
-                      if (_dstQuadNorm == null) _autoFit();
-                    }
-                  }),
+                  onTap: () {
+                    setState(() {
+                      _quadMode = !_quadMode;
+                      if (_quadMode) {
+                        _rectifyMode = false;
+                        _autoRegistered = false;
+                        if (_dstQuadNorm == null) _autoFit();
+                      }
+                    });
+                    _scheduleScore();
+                  },
                 ),
               ),
             ],
@@ -1353,6 +1487,129 @@ class _StatusChip extends StatelessWidget {
           fontSize: 11,
           fontWeight: FontWeight.w600,
           letterSpacing: 0.6,
+        ),
+      ),
+    );
+  }
+}
+
+/// 一致率チップ（正規化相互相関 0〜100%）
+class _MatchChip extends StatelessWidget {
+  const _MatchChip({
+    required this.percent,
+    required this.reliable,
+    required this.busy,
+  });
+
+  /// 一致率（0〜100）。null はまだ計算前
+  final double? percent;
+
+  /// 十分に重なっているか（低いと信頼できない）
+  final bool reliable;
+
+  /// 計算中
+  final bool busy;
+
+  Color get _color {
+    final p = percent;
+    if (p == null) return AppColors.inkSoft;
+    if (!reliable) return AppColors.inkSoft;
+    if (p >= 70) return AppColors.teal;
+    if (p >= 40) return AppColors.gold;
+    return AppColors.vermilion;
+  }
+
+  IconData get _icon {
+    final p = percent;
+    if (p == null || !reliable) return Icons.help_outline_rounded;
+    if (p >= 70) return Icons.check_circle_rounded;
+    if (p >= 40) return Icons.adjust_rounded;
+    return Icons.error_outline_rounded;
+  }
+
+  String get _label {
+    if (busy && percent == null) return '一致率を計算中…';
+    final p = percent;
+    if (p == null) return '一致率 —';
+    if (!reliable) return '一致率 — （重なりが小さい）';
+    return '一致率 ${p.round()}%';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = _color;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: c.withValues(alpha: 0.45), width: 1.2),
+        boxShadow: [
+          BoxShadow(
+            color: AppColors.ink.withValues(alpha: 0.12),
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (busy)
+            SizedBox(
+              width: 12,
+              height: 12,
+              child: CircularProgressIndicator(strokeWidth: 1.8, color: c),
+            )
+          else
+            Icon(_icon, size: 14, color: c),
+          const SizedBox(width: 6),
+          Text(
+            _label,
+            style: TextStyle(
+              color: AppColors.ink,
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.3,
+            ),
+          ),
+          if (percent != null && reliable && !busy) ...[
+            const SizedBox(width: 7),
+            _MatchBar(percent: percent!),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 一致率のバー
+class _MatchBar extends StatelessWidget {
+  const _MatchBar({required this.percent});
+
+  final double percent;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = (percent / 100.0).clamp(0.0, 1.0);
+    final color = p >= 0.7
+        ? AppColors.teal
+        : p >= 0.4
+            ? AppColors.gold
+            : AppColors.vermilion;
+    return SizedBox(
+      width: 54,
+      height: 6,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(3),
+        child: Stack(
+          children: [
+            Container(color: AppColors.washiDark),
+            FractionallySizedBox(
+              widthFactor: p.toDouble(),
+              child: Container(color: color),
+            ),
+          ],
         ),
       ),
     );

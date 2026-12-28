@@ -33,6 +33,25 @@ class RegistrationResult {
   });
 }
 
+/// 2枚の写真がどれくらい一致しているかの指標。
+class MatchScore {
+  /// 正規化相互相関（-1〜1、1 が完全一致）
+  final double correlation;
+
+  /// 重なっている面積の割合（0〜1）。小さいときは数値の信頼性が低い
+  final double overlap;
+
+  const MatchScore({required this.correlation, required this.overlap});
+
+  /// 一致率（0〜100）。負の相関は 0% として扱う
+  double get percent => correlation.isNaN
+      ? 0
+      : (correlation.clamp(0.0, 1.0) * 100.0);
+
+  /// 面積が十分に重なっていて、数値を信用してよいか
+  bool get reliable => overlap >= 0.15;
+}
+
 /// 検出に失敗したときの初期値（画像全体の四隅）
 const List<Offset> kFullQuad = [
   Offset(0, 0),
@@ -176,6 +195,81 @@ Future<RegistrationResult?> registerOverlayImages(
     refined: refined,
     baseQuad: baseQuad,
     overlayQuad: overlayQuad,
+  );
+}
+
+/// 2枚の写真の一致率（正規化相互相関）を計算する。
+///
+/// [h] は overlay の正規化座標 (0..1) → base の正規化座標 (0..1) の射影変換。
+/// 縮尺・傾き・遠近を合わせた状態での「模様の似具合」を 0〜1 で返す。
+Future<MatchScore> computeMatchScore(
+  ui.Image base,
+  ui.Image overlay,
+  List<double> h,
+) async {
+  const maxDim = 256;
+  final b = await _grayFrom(base, maxDim);
+  final o = await _grayFrom(overlay, maxDim);
+  if (b == null || o == null) {
+    return const MatchScore(correlation: 0, overlap: 0);
+  }
+  final hInv = invertHomography(h);
+
+  var sumB = 0.0, sumO = 0.0, sumBB = 0.0, sumOO = 0.0, sumBO = 0.0;
+  var count = 0;
+  var total = 0;
+
+  for (var j = 0; j < b.h; j++) {
+    final v = (j + 0.5) / b.h;
+    for (var i = 0; i < b.w; i++) {
+      total++;
+      final u = (i + 0.5) / b.w;
+      // base の点 → overlay の点へ（base→overlay の変換は h の逆行列）
+      final ww = hInv[6] * u + hInv[7] * v + 1.0;
+      if (ww.abs() < 1e-9) continue;
+      final x = (hInv[0] * u + hInv[1] * v + hInv[2]) / ww;
+      final y = (hInv[3] * u + hInv[4] * v + hInv[5]) / ww;
+      if (x < 0 || x > 1 || y < 0 || y > 1) continue;
+
+      final ox = x * o.w - 0.5;
+      final oy = y * o.h - 0.5;
+      final x0 = ox.floor();
+      final y0 = oy.floor();
+      if (x0 < 0 || y0 < 0 || x0 + 1 >= o.w || y0 + 1 >= o.h) continue;
+      final fx = ox - x0;
+      final fy = oy - y0;
+      final i00 = y0 * o.w + x0;
+      final i10 = i00 + 1;
+      final i01 = i00 + o.w;
+      final i11 = i01 + 1;
+      final ov = o.data[i00] * (1 - fx) * (1 - fy) +
+          o.data[i10] * fx * (1 - fy) +
+          o.data[i01] * (1 - fx) * fy +
+          o.data[i11] * fx * fy;
+      final bv = b.data[j * b.w + i];
+      sumB += bv;
+      sumO += ov;
+      sumBB += bv * bv;
+      sumOO += ov * ov;
+      sumBO += bv * ov;
+      count++;
+    }
+  }
+
+  if (count < 64) return const MatchScore(correlation: 0, overlap: 0);
+
+  final n = count.toDouble();
+  final meanB = sumB / n;
+  final meanO = sumO / n;
+  final varB = sumBB / n - meanB * meanB;
+  final varO = sumOO / n - meanO * meanO;
+  final cov = sumBO / n - meanB * meanO;
+  final denom = math.sqrt(math.max(varB, 0) * math.max(varO, 0));
+  final corr = denom > 1e-9 ? cov / denom : 0.0;
+
+  return MatchScore(
+    correlation: corr,
+    overlap: count / math.max(total, 1),
   );
 }
 

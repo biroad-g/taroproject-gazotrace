@@ -42,4 +42,31 @@ void main() {
     // 残差が小さい（よく重なっている）こと
     expect(result.residual, lessThan(0.6));
   });
+
+  test('match score is high when aligned and drops when shifted', () async {
+    final base = await _load('meishi_base.jpg');
+    final overlay = await _load('meishi_overlay.jpg');
+
+    final result = await registerOverlayImages(base, overlay);
+    expect(result, isNotNull);
+
+    final aligned = await computeMatchScore(base, overlay, result!.homography);
+    // ignore: avoid_print
+    print('aligned  correlation=${aligned.correlation} '
+        'percent=${aligned.percent.toStringAsFixed(1)} '
+        'overlap=${aligned.overlap.toStringAsFixed(3)}');
+
+    // ずらした（＝重なりの悪い）変換で比べる
+    final shifted = List<double>.from(result.homography);
+    shifted[2] += 0.25; // 横に 25% ずらす
+    final off = await computeMatchScore(base, overlay, shifted);
+    // ignore: avoid_print
+    print('shifted  correlation=${off.correlation} '
+        'percent=${off.percent.toStringAsFixed(1)} '
+        'overlap=${off.overlap.toStringAsFixed(3)}');
+
+    expect(aligned.overlap, greaterThan(0.15));
+    expect(aligned.percent, greaterThan(50));
+    expect(aligned.percent, greaterThan(off.percent));
+  });
 }
