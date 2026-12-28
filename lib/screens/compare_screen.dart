@@ -61,7 +61,7 @@ class _CompareScreenState extends State<CompareScreen>
   // ---- 微調整（重ね画像を上下左右にわずかずつ動かす）----
   // 歩幅はキャンバスの短辺に対する割合。端末の大きさが変わっても
   // 「少しずつ」の体感が変わらないようにしている。
-  static const List<double> _nudgeSteps = [0.0015, 0.005, 0.015];
+  static const List<double> _nudgeSteps = [0.003, 0.010, 0.030];
   static const List<String> _nudgeLabels = ['こまか', 'ふつう', 'おおき'];
   int _nudgeStepIndex = 1;
 
@@ -1234,104 +1234,155 @@ class _CompareScreenState extends State<CompareScreen>
   /// 重ね画像を上下左右にわずかずつ動かすボタン列
   Widget _buildNudgeRow() {
     final busy = _baseImage == null;
-    return Row(
-      children: [
-        _NudgeButton(
-          icon: Icons.keyboard_arrow_left_rounded,
-          label: '左へずらす',
-          onStep: busy ? null : () => _nudge(const Offset(-1, 0)),
-        ),
-        const SizedBox(width: 4),
-        _NudgeButton(
-          icon: Icons.keyboard_arrow_right_rounded,
-          label: '右へずらす',
-          onStep: busy ? null : () => _nudge(const Offset(1, 0)),
-        ),
-        const SizedBox(width: 14),
-        _NudgeButton(
-          icon: Icons.keyboard_arrow_up_rounded,
-          label: '上へずらす',
-          onStep: busy ? null : () => _nudge(const Offset(0, -1)),
-        ),
-        const SizedBox(width: 4),
-        _NudgeButton(
-          icon: Icons.keyboard_arrow_down_rounded,
-          label: '下へずらす',
-          onStep: busy ? null : () => _nudge(const Offset(0, 1)),
-        ),
-        const Spacer(),
-        // 1タップの歩幅（タップで こまか→ふつう→おおき と切り替え）
-        Semantics(
-          button: true,
-          label: '1タップでずらす幅を切り替える',
-          child: GestureDetector(
-            onTap: () => setState(() {
-              _nudgeStepIndex = (_nudgeStepIndex + 1) % _nudgeSteps.length;
-            }),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
-              decoration: BoxDecoration(
-                color: AppColors.washi,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: AppColors.washiDark),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text(
-                    '歩幅',
-                    style: TextStyle(
-                      fontSize: 9.5,
-                      color: AppColors.inkSoft,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    _nudgeLabels[_nudgeStepIndex],
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w800,
-                      color: AppColors.ink,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 6),
-        // ずらした分を 0 に戻す
-        Semantics(
-          button: true,
-          label: 'ずらした分を戻す',
-          child: GestureDetector(
-            onTap: busy ? null : _resetNudge,
-            child: Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                color: _offset == Offset.zero
-                    ? AppColors.washi
-                    : AppColors.crimson.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: _offset == Offset.zero
-                      ? AppColors.washiDark
-                      : AppColors.crimson.withValues(alpha: 0.35),
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+      decoration: BoxDecoration(
+        color: AppColors.crimson.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.crimson.withValues(alpha: 0.28)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.open_with_rounded,
+                  size: 15, color: AppColors.crimson),
+              const SizedBox(width: 6),
+              const Text(
+                '微調整｜重ねた写真をずらす',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.crimson,
+                  letterSpacing: 0.4,
                 ),
               ),
-              child: Icon(
-                Icons.filter_center_focus_rounded,
-                size: 17,
-                color: _offset == Offset.zero
-                    ? AppColors.inkSoft
-                    : AppColors.crimson,
+              const Spacer(),
+              if (_offset != Offset.zero) ...[
+                Text(
+                  '横${_offset.dx.round()} 縦${_offset.dy.round()}px',
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.inkSoft,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              // 1タップの歩幅（タップで こまか→ふつう→おおき と切り替え）
+              Semantics(
+                button: true,
+                label: '1タップでずらす幅を切り替える',
+                child: GestureDetector(
+                  onTap: () => setState(() {
+                    _nudgeStepIndex =
+                        (_nudgeStepIndex + 1) % _nudgeSteps.length;
+                  }),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppColors.washiDark),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text(
+                          '歩幅',
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            color: AppColors.inkSoft,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          _nudgeLabels[_nudgeStepIndex],
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.ink,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-            ),
+            ],
           ),
-        ),
-      ],
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _NudgeButton(
+                  icon: Icons.arrow_back_rounded,
+                  label: '左',
+                  onStep: busy ? null : () => _nudge(const Offset(-1, 0)),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _NudgeButton(
+                  icon: Icons.arrow_upward_rounded,
+                  label: '上',
+                  onStep: busy ? null : () => _nudge(const Offset(0, -1)),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _NudgeButton(
+                  icon: Icons.arrow_downward_rounded,
+                  label: '下',
+                  onStep: busy ? null : () => _nudge(const Offset(0, 1)),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _NudgeButton(
+                  icon: Icons.arrow_forward_rounded,
+                  label: '右',
+                  onStep: busy ? null : () => _nudge(const Offset(1, 0)),
+                ),
+              ),
+              const SizedBox(width: 10),
+              // ずらした分を 0 に戻す
+              Semantics(
+                button: true,
+                label: 'ずらした分を戻す',
+                child: GestureDetector(
+                  onTap: busy ? null : _resetNudge,
+                  child: Container(
+                    width: 46,
+                    height: 46,
+                    decoration: BoxDecoration(
+                      color: _offset == Offset.zero
+                          ? Colors.white
+                          : AppColors.crimson,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: _offset == Offset.zero
+                            ? AppColors.washiDark
+                            : AppColors.crimson,
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.restart_alt_rounded,
+                      size: 21,
+                      color: _offset == Offset.zero
+                          ? AppColors.inkSoft
+                          : Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -1505,25 +1556,51 @@ class _NudgeButtonState extends State<_NudgeButton> {
     final enabled = widget.onStep != null;
     return Semantics(
       button: true,
-      label: widget.label,
+      label: '${widget.label}へずらす',
       child: Listener(
         onPointerDown: _down,
         onPointerUp: (_) => _stop(),
         onPointerCancel: (_) => _stop(),
         child: Container(
-          width: 34,
-          height: 34,
+          height: 46,
           decoration: BoxDecoration(
-            color: _pressed
-                ? AppColors.ink.withValues(alpha: 0.14)
-                : AppColors.washi,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: AppColors.washiDark),
+            color: _pressed ? AppColors.crimson : Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: _pressed ? AppColors.crimson : AppColors.crimson
+                  .withValues(alpha: 0.45),
+              width: 1.4,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.ink.withValues(alpha: 0.08),
+                blurRadius: 6,
+                offset: const Offset(0, 2),
+              ),
+            ],
           ),
-          child: Icon(
-            widget.icon,
-            size: 20,
-            color: enabled ? AppColors.ink : AppColors.inkSoft,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                widget.icon,
+                size: 22,
+                color: _pressed
+                    ? Colors.white
+                    : (enabled ? AppColors.crimson : AppColors.inkSoft),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                widget.label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                  color: _pressed
+                      ? Colors.white
+                      : (enabled ? AppColors.ink : AppColors.inkSoft),
+                ),
+              ),
+            ],
           ),
         ),
       ),
