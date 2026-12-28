@@ -162,10 +162,10 @@ Future<RegistrationResult?> registerOverlayImages(
     }
   }
 
-  // 粗い解像度から順に詰めていく
-  const scales = [128, 256, 480];
-  const iters = [24, 20, 14];
-  const strides = [1, 1, 2];
+  // 粗い解像度から順に詰めていく（最後に高解像度で追い込む）
+  const scales = [128, 256, 480, 768];
+  const iters = [24, 20, 14, 10];
+  const strides = [1, 1, 2, 2];
 
   for (var s = 0; s < scales.length; s++) {
     final b = await _grayFrom(base, scales[s]);
@@ -198,38 +198,132 @@ Future<RegistrationResult?> registerOverlayImages(
   );
 }
 
-/// 2枚の写真の一致率（正規化相互相関）を計算する。
+/// 2枚の写真の一致率を計算する。
 ///
 /// [h] は overlay の正規化座標 (0..1) → base の正規化座標 (0..1) の射影変換。
-/// 縮尺・傾き・遠近を合わせた状態での「模様の似具合」を 0〜1 で返す。
+///
+/// ただの明るさの比較ではなく「**照明ムラとコントラスト差を消した線と模様**」
+/// （DoG: 差のガウシアン = 帯域通過フィルタ）どうしで比べるので、
+/// 撮影条件が違う同じ書類でも高い一致率が出る。
+/// [baseQuad] / [overlayQuad] を渡すと、紙の内側だけを比べて
+/// 机の汚れや影の影響を除ける（内側が小さすぎる場合は画像全体で比べる）。
 Future<MatchScore> computeMatchScore(
   ui.Image base,
   ui.Image overlay,
-  List<double> h,
-) async {
-  const maxDim = 256;
+  List<double> h, {
+  List<Offset>? baseQuad,
+  List<Offset>? overlayQuad,
+}) async {
+  const maxDim = 384;
   final b = await _grayFrom(base, maxDim);
   final o = await _grayFrom(overlay, maxDim);
   if (b == null || o == null) {
     return const MatchScore(correlation: 0, overlap: 0);
   }
-  final hInv = invertHomography(h);
 
+  // 照明ムラ・コントラスト差・軽いボケを消す（帯域通過）。
+  // 帯域の幅は「文字の大きさ」に合わせて決める。狭すぎると
+  // 指先ほどのわずかなずれで数値が落ちてしまうので、少し広めに取る。
+  final shortSide = math.min(b.w, b.h);
+  final r1 = math.max(2, (shortSide * 0.013).round());
+  final r2 = math.max(8, (shortSide * 0.083).round());
+  final bBand = _bandPass(b, r1, r2);
+  final oBand = _bandPass(o, r1, r2);
+
+  final hInv = invertHomography(h);
+  const stride = 2;
+
+  // 1回目：全体で比べる
+  final all = _correlate(b, bBand, o, oBand, hInv, null, null, stride);
+
+  if (baseQuad == null || overlayQuad == null) {
+    return MatchScore(correlation: all.corr, overlap: all.overlap);
+  }
+
+  // 2回目：紙の内側だけ（余白を少し内側に寄せて縁の影を除く）
+  final bIn = _shrinkQuad(baseQuad, 0.04);
+  final oIn = _shrinkQuad(overlayQuad, 0.04);
+  final card = _correlate(b, bBand, o, oBand, hInv, bIn, oIn, 1);
+
+  // 紙が画面のごく一部しかない場合は、全体の数値を採用する
+  if (card.overlap < 0.03 || card.count < 2000) {
+    return MatchScore(
+      correlation: math.max(all.corr, card.corr),
+      overlap: all.overlap,
+    );
+  }
+
+  // 紙の内側のほうが明らかに当てになるので、こちらを採用
+  return MatchScore(
+    correlation: card.corr,
+    overlap: math.max(all.overlap, card.overlap),
+  );
+}
+
+class _Corr {
+  final double corr;
+  final double overlap;
+  final int count;
+  const _Corr(this.corr, this.overlap, this.count);
+}
+
+/// 四角形を中心を保って少し縮める（影や余白を避けるため）
+List<Offset> _shrinkQuad(List<Offset> q, double t) {
+  var cx = 0.0, cy = 0.0;
+  for (final p in q) {
+    cx += p.dx;
+    cy += p.dy;
+  }
+  cx /= q.length;
+  cy /= q.length;
+  return [
+    for (final p in q)
+      Offset(p.dx + (cx - p.dx) * t, p.dy + (cy - p.dy) * t),
+  ];
+}
+
+/// 凸四角形の内側かどうか
+bool _insideQuad(List<Offset> q, double u, double v) {
+  var pos = 0;
+  var neg = 0;
+  for (var i = 0; i < 4; i++) {
+    final a = q[i];
+    final c = q[(i + 1) % 4];
+    final cross = (c.dx - a.dx) * (v - a.dy) - (c.dy - a.dy) * (u - a.dx);
+    if (cross > 0) pos++;
+    if (cross < 0) neg++;
+  }
+  return pos == 0 || neg == 0;
+}
+
+_Corr _correlate(
+  _Gray b,
+  Float32List bBand,
+  _Gray o,
+  Float32List oBand,
+  List<double> hInv,
+  List<Offset>? bQuad,
+  List<Offset>? oQuad,
+  int stride,
+) {
   var sumB = 0.0, sumO = 0.0, sumBB = 0.0, sumOO = 0.0, sumBO = 0.0;
   var count = 0;
   var total = 0;
 
-  for (var j = 0; j < b.h; j++) {
+  for (var j = 0; j < b.h; j += stride) {
     final v = (j + 0.5) / b.h;
-    for (var i = 0; i < b.w; i++) {
+    for (var i = 0; i < b.w; i += stride) {
       total++;
       final u = (i + 0.5) / b.w;
+      if (bQuad != null && !_insideQuad(bQuad, u, v)) continue;
+
       // base の点 → overlay の点へ（base→overlay の変換は h の逆行列）
       final ww = hInv[6] * u + hInv[7] * v + 1.0;
       if (ww.abs() < 1e-9) continue;
       final x = (hInv[0] * u + hInv[1] * v + hInv[2]) / ww;
       final y = (hInv[3] * u + hInv[4] * v + hInv[5]) / ww;
       if (x < 0 || x > 1 || y < 0 || y > 1) continue;
+      if (oQuad != null && !_insideQuad(oQuad, x, y)) continue;
 
       final ox = x * o.w - 0.5;
       final oy = y * o.h - 0.5;
@@ -242,11 +336,11 @@ Future<MatchScore> computeMatchScore(
       final i10 = i00 + 1;
       final i01 = i00 + o.w;
       final i11 = i01 + 1;
-      final ov = o.data[i00] * (1 - fx) * (1 - fy) +
-          o.data[i10] * fx * (1 - fy) +
-          o.data[i01] * (1 - fx) * fy +
-          o.data[i11] * fx * fy;
-      final bv = b.data[j * b.w + i];
+      final ov = oBand[i00] * (1 - fx) * (1 - fy) +
+          oBand[i10] * fx * (1 - fy) +
+          oBand[i01] * (1 - fx) * fy +
+          oBand[i11] * fx * fy;
+      final bv = bBand[j * b.w + i];
       sumB += bv;
       sumO += ov;
       sumBB += bv * bv;
@@ -256,7 +350,7 @@ Future<MatchScore> computeMatchScore(
     }
   }
 
-  if (count < 64) return const MatchScore(correlation: 0, overlap: 0);
+  if (count < 64) return const _Corr(0, 0, 0);
 
   final n = count.toDouble();
   final meanB = sumB / n;
@@ -265,13 +359,81 @@ Future<MatchScore> computeMatchScore(
   final varO = sumOO / n - meanO * meanO;
   final cov = sumBO / n - meanB * meanO;
   final denom = math.sqrt(math.max(varB, 0) * math.max(varO, 0));
-  final corr = denom > 1e-9 ? cov / denom : 0.0;
-
-  return MatchScore(
-    correlation: corr,
-    overlap: count / math.max(total, 1),
+  return _Corr(
+    denom > 1e-9 ? cov / denom : 0.0,
+    count / math.max(total, 1),
+    count,
   );
 }
+
+// ---------------------------------------------------------------- 内部実装
+
+/// 平均値 0・標準偏差 1 に揃えて、明るさの好みを消す
+void _zeroMeanUnitVar(Float32List d) {
+  final n = d.length;
+  var s = 0.0;
+  var s2 = 0.0;
+  for (var i = 0; i < n; i++) {
+    s += d[i];
+    s2 += d[i] * d[i];
+  }
+  final mean = s / n;
+  final std = math.sqrt(math.max(s2 / n - mean * mean, 1e-6));
+  for (var i = 0; i < n; i++) {
+    d[i] = (d[i] - mean) / std;
+  }
+}
+
+/// ボックス平均（積分しない素直な実装：半径ぶんの単純平均）
+Float32List _boxBlur(Float32List src, int w, int h, int r) {
+  if (r <= 0) return Float32List.fromList(src);
+  final tmp = Float32List(w * h);
+  final out = Float32List(w * h);
+  final rr = math.min(r, math.min(w, h) - 1);
+  for (var y = 0; y < h; y++) {
+    final row = y * w;
+    var sum = 0.0;
+    var cnt = 0;
+    for (var x = -rr; x <= rr; x++) {
+      sum += src[row + x.clamp(0, w - 1)];
+      cnt++;
+    }
+    for (var x = 0; x < w; x++) {
+      tmp[row + x] = sum / cnt;
+      sum += src[row + (x + rr + 1).clamp(0, w - 1)] -
+          src[row + (x - rr).clamp(0, w - 1)];
+    }
+  }
+  for (var x = 0; x < w; x++) {
+    var sum = 0.0;
+    var cnt = 0;
+    for (var y = -rr; y <= rr; y++) {
+      sum += tmp[y.clamp(0, h - 1) * w + x];
+      cnt++;
+    }
+    for (var y = 0; y < h; y++) {
+      out[y * w + x] = sum / cnt;
+      sum += tmp[(y + rr + 1).clamp(0, h - 1) * w + x] -
+          tmp[(y - rr).clamp(0, h - 1) * w + x];
+    }
+  }
+  return out;
+}
+
+/// 差のガウシアン（DoG）= 照明ムラを消して線と模様だけを取り出す
+Float32List _bandPass(_Gray g, int r1, int r2) {
+  final a = _boxBlur(g.data, g.w, g.h, r1);
+  final b = _boxBlur(g.data, g.w, g.h, r2);
+  final out = Float32List(a.length);
+  for (var i = 0; i < a.length; i++) {
+    out[i] = a[i] - b[i];
+  }
+  _zeroMeanUnitVar(out);
+  return out;
+}
+
+// ---------------------------------------------------------------- 内部実装
+
 
 // ---------------------------------------------------------------- 内部実装
 

@@ -509,7 +509,31 @@ class _CompareScreenState extends State<CompareScreen>
       final baseNative = await _decodeNative(_baseImage);
       final overlayNative = await _decodeNative(_overlayImage);
       if (baseNative == null || overlayNative == null) return;
-      final score = await computeMatchScore(baseNative, overlayNative, h);
+
+      // 「キャンバス座標の四隅」を、それぞれの画像の中の座標 (0..1) に直す
+      List<Offset>? toImageNorm(List<Offset>? quad, Size imageSize) {
+        if (quad == null || _canvasSize == Size.zero) return null;
+        final rect = containRect(imageSize, _canvasSize);
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        return [
+          for (final n in quad)
+            Offset(
+              (n.dx * _canvasSize.width - rect.left) / rect.width,
+              (n.dy * _canvasSize.height - rect.top) / rect.height,
+            ),
+        ];
+      }
+
+      final bq = toImageNorm(_baseQuadNorm, _basePixelSize);
+      final oq = toImageNorm(_overlayQuadNorm, _overlayPixelSize);
+
+      final score = await computeMatchScore(
+        baseNative,
+        overlayNative,
+        h,
+        baseQuad: bq,
+        overlayQuad: oq,
+      );
       if (!mounted) return;
       setState(() {
         _matchScore = score;
@@ -1514,17 +1538,27 @@ class _MatchChip extends StatelessWidget {
     final p = percent;
     if (p == null) return AppColors.inkSoft;
     if (!reliable) return AppColors.inkSoft;
-    if (p >= 70) return AppColors.teal;
-    if (p >= 40) return AppColors.gold;
+    if (p >= 85) return AppColors.teal;
+    if (p >= 60) return AppColors.gold;
     return AppColors.vermilion;
   }
 
   IconData get _icon {
     final p = percent;
     if (p == null || !reliable) return Icons.help_outline_rounded;
-    if (p >= 70) return Icons.check_circle_rounded;
-    if (p >= 40) return Icons.adjust_rounded;
+    if (p >= 85) return Icons.check_circle_rounded;
+    if (p >= 60) return Icons.adjust_rounded;
     return Icons.error_outline_rounded;
+  }
+
+  /// 一致率を言葉でも添える
+  String get _verdict {
+    final p = percent;
+    if (p == null || !reliable) return '';
+    if (p >= 85) return '同じもの';
+    if (p >= 60) return 'だいたい同じ';
+    if (p >= 35) return '似ている部分あり';
+    return '別のもの';
   }
 
   String get _label {
@@ -1577,6 +1611,24 @@ class _MatchChip extends StatelessWidget {
             const SizedBox(width: 7),
             _MatchBar(percent: percent!),
           ],
+          if (_verdict.isNotEmpty && !busy) ...[
+            const SizedBox(width: 7),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: c.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                _verdict,
+                style: TextStyle(
+                  color: c,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1592,9 +1644,9 @@ class _MatchBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = (percent / 100.0).clamp(0.0, 1.0);
-    final color = p >= 0.7
+    final color = p >= 0.85
         ? AppColors.teal
-        : p >= 0.4
+        : p >= 0.6
             ? AppColors.gold
             : AppColors.vermilion;
     return SizedBox(
