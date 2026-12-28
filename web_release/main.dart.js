@@ -20710,8 +20710,8 @@ s=29
 return A.B(A.dC(d5,384),$async$fx)
 case 29:f=d7
 if(g!=null&&f!=null){e=Math.min(g.a,g.b)
-d=Math.max(2,B.c.V(e*0.013))
-c=Math.max(8,B.c.V(e*0.083))
+d=Math.max(2,B.c.V(e*0.008))
+c=Math.max(4,B.c.V(e*0.05))
 b=J.cv(c9)===4?A.Nq(c9,0.04):null
 a=A.hi(g,d,c)
 a0=A.zq(n,g.a,g.b,f.a,f.b)
@@ -20756,8 +20756,8 @@ s=1
 break}p=d4.a
 o=d4.b
 n=Math.min(p,o)
-m=Math.max(2,B.c.V(n*0.013))
-l=Math.max(8,B.c.V(n*0.083))
+m=Math.max(2,B.c.V(n*0.008))
+l=Math.max(4,B.c.V(n*0.05))
 k=A.hi(d4,m,l)
 j=d8==null?null:A.Nq(d8,0.04)
 i=t.n
@@ -20817,8 +20817,8 @@ if(c6==null||c7==null){s=6
 break}i=c6.a
 h=c6.b
 c8=Math.min(i,h)
-c9=Math.max(2,B.c.V(c8*0.013))
-d0=Math.max(8,B.c.V(c8*0.083))
+c9=Math.max(2,B.c.V(c8*0.008))
+d0=Math.max(4,B.c.V(c8*0.05))
 d1=A.hi(c6,c9,d0)
 d2=A.zq(b8,i,h,c7.a,c7.b)
 d3=A.qe(c6,d1,c7,A.hi(c7,Math.max(1,B.c.V(c9*d2)),Math.max(2,B.c.V(d0*d2))),b8,j,null,2)
@@ -20844,8 +20844,8 @@ s=1
 break}p=e.a
 o=e.b
 n=Math.min(p,o)
-m=Math.max(2,B.c.V(n*0.013))
-l=Math.max(8,B.c.V(n*0.083))
+m=Math.max(2,B.c.V(n*0.008))
+l=Math.max(4,B.c.V(n*0.05))
 k=A.hi(e,m,l)
 j=A.NA(c)
 i=A.zq(j,p,o,d.a,d.b)
@@ -21026,7 +21026,7 @@ s=1
 break
 case 1:return A.G(q,r)}})
 return A.H($async$dC,r)},
-akU(f8,f9,g0,g1,g2,g3,g4){var s,r,q,p,o,n,m,l,k,j,i,h,g,f,e,d,c,b,a,a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,d0,d1,d2,d3,d4,d5,d6,d7,d8,d9,e0,e1,e2,e3,e4,e5,e6=f8.a,e7=f8.b,e8=Math.min(e6,e7),e9=Math.max(2,B.c.V(e8*0.013)),f0=Math.max(8,B.c.V(e8*0.083)),f1=A.hi(f8,e9,f0),f2=new A.abw(A.v(t.S,t.s4),f9,e9,f0),f3=t.i,f4=A.dh(g0,!0,f3),f5=f9.a,f6=f9.b,f7=A.qe(f8,f1,f9,f2.$1(A.zq(f4,e6,e7,f5,f6)),f4,g3,null,g2).a
+akU(f8,f9,g0,g1,g2,g3,g4){var s,r,q,p,o,n,m,l,k,j,i,h,g,f,e,d,c,b,a,a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,d0,d1,d2,d3,d4,d5,d6,d7,d8,d9,e0,e1,e2,e3,e4,e5,e6=f8.a,e7=f8.b,e8=Math.min(e6,e7),e9=Math.max(2,B.c.V(e8*0.008)),f0=Math.max(4,B.c.V(e8*0.05)),f1=A.hi(f8,e9,f0),f2=new A.abw(A.v(t.S,t.s4),f9,e9,f0),f3=t.i,f4=A.dh(g0,!0,f3),f5=f9.a,f6=f9.b,f7=A.qe(f8,f1,f9,f2.$1(A.zq(f4,e6,e7,f5,f6)),f4,g3,null,g2).a
 if(!isFinite(f7))return null
 s=(B.f.fb(e6,g2)+1)*(B.f.fb(e7,g2)+1)
 r=new Float64Array(s)
