@@ -2,7 +2,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image_overlay_compare/utils/perspective.dart';
+import 'package:image_overlay_compare/utils/card_detect.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();

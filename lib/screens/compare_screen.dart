@@ -11,6 +11,7 @@ import '../app_theme.dart';
 import '../services/auth_service.dart';
 import '../services/settings_service.dart';
 import '../utils/auto_align.dart';
+import '../utils/card_detect.dart';
 import '../utils/perspective.dart';
 import '../widgets/alignment_grid_painter.dart';
 import 'lock_screen.dart';

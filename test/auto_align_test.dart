@@ -39,8 +39,9 @@ void main() {
       expect(p.dy, inInclusiveRange(-0.5, 1.5));
     }
 
-    // 残差が小さい（よく重なっている）こと
-    expect(result.residual, lessThan(0.6));
+    // 照合し終えたときの「一致率（0〜1）」が十分に高いこと。
+    // residual は内部では残差ではなく、詰めた後の一致率を持つ。
+    expect(result.residual, greaterThan(0.5));
   });
 
   test('match score is high when aligned and drops when shifted', () async {

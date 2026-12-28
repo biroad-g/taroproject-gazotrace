@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/painting.dart';
 
+import 'card_detect.dart';
 import 'perspective.dart';
 
 /// 2枚の写真を「画像の明暗パターン」で直接照合した結果。
@@ -12,7 +13,8 @@ class RegistrationResult {
   /// 9要素（3x3 行列の行優先）で、h[8] は 1 に正規化してある。
   final List<double> homography;
 
-  /// 収束後の1画素あたり二乗残差（0 に近いほどよく重なっている）
+  /// 照合を詰めた後の「一致率」（0〜1、1 が完全一致）。
+  /// 名前は従来どおり residual だが、中身は正規化相互相関そのもの。
   final double residual;
 
   /// ECC による精密化が実際に効いたか
@@ -127,39 +129,45 @@ Future<RegistrationResult?> registerOverlayImages(
     overlayQuad = kFullQuad;
   }
 
-  var hInv = invertHomography(_quadHomography(overlayQuad, baseQuad));
+  final hQuad = invertHomography(_quadHomography(overlayQuad, baseQuad));
+  var hInv = hQuad;
 
   var refined = false;
   var residual = double.infinity;
 
-  // 粗い解像度。ここで 4 通りの向き（0/90/180/270度）を試して最も合うものを選ぶ
+  // 照合は「影や照明ムラを消した DoG 画像」で行う。
+  // ふつうの明るさのままだと、照明の違いが収束先を狂わせる。
+  // ここで 4 通りの向き（0/90/180/270度）を試して最も合うものを選ぶ。
   final coarseB = await _grayFrom(base, 96);
   final coarseO = await _grayFrom(overlay, 96);
 
   if (coarseB != null && coarseO != null) {
+    final dogB = _bandPass(coarseB, 1, 4);
+    final dogO = _bandPass(coarseO, 1, 4);
     List<double>? bestH;
-    var bestErr = double.infinity;
+    var bestCorr = -2.0;
     for (var shift = 0; shift < 4; shift++) {
       final rotated = [
         for (var i = 0; i < 4; i++) overlayQuad[(i + shift) % 4],
       ];
       var cand = invertHomography(_quadHomography(rotated, baseQuad));
-      final res = _eccRefine(coarseB, coarseO, cand, 24, 1);
-      if (res == null) continue;
-      cand = res.$1;
-      // 縦書きの名刺などは、90度回した解も残差が近くなりがち。
-      // 写真はふつう同じ向きに撮るので、回転させた候補には不利な係数をかける。
-      final score = res.$2 * (shift == 0 ? 1.0 : 1.6);
-      if (score < bestErr) {
-        bestErr = score;
+      // DoG どうしの相関が高いほど「同じ模様」なので、それを基準に選ぶ
+      var corr = _correlationDog(coarseB, dogB, coarseO, dogO, cand, 1);
+      if (shift != 0) corr *= 0.97; // 写真はふつう同じ向き。回転解は少し不利に
+      if (corr > bestCorr) {
+        bestCorr = corr;
         bestH = cand;
       }
     }
-    if (bestH != null) {
+    // 四隅の対応がそのまま正しい場合もあるので、いいほうを採用する
+    final corrQuad = _correlationDog(coarseB, dogB, coarseO, dogO, hQuad, 1);
+    if (bestH != null && bestCorr > corrQuad) {
       hInv = bestH;
-      residual = bestErr;
-      refined = true;
+    } else if (corrQuad > 0) {
+      hInv = hQuad;
+      bestH = hQuad;
     }
+    refined = true;
   }
 
   // 粗い解像度から順に詰めていく（最後に高解像度で追い込む）
@@ -172,7 +180,7 @@ Future<RegistrationResult?> registerOverlayImages(
     final o = await _grayFrom(overlay, scales[s]);
     if (b == null || o == null) continue;
 
-    final res = _eccRefine(b, o, hInv, iters[s], strides[s]);
+    final res = _refineByNccDog(b, o, hInv, iters[s], strides[s]);
     if (res != null) {
       hInv = res.$1;
       residual = res.$2;
@@ -432,8 +440,62 @@ Float32List _bandPass(_Gray g, int r1, int r2) {
   return out;
 }
 
-// ---------------------------------------------------------------- 内部実装
+// ---------------------------------------------------------------- DoG で ECC
 
+/// DoG 画像どうしの正規化相互相関（向き・大まかな位置の候補を選ぶため）
+double _correlationDog(
+  _Gray b,
+  Float32List bDog,
+  _Gray o,
+  Float32List oDog,
+  List<double> h,
+  int stride,
+) {
+  var sumB = 0.0, sumO = 0.0, sumBB = 0.0, sumOO = 0.0, sumBO = 0.0;
+  var count = 0;
+  for (var j = 0; j < b.h; j += stride) {
+    final v = (j + 0.5) / b.h;
+    for (var i = 0; i < b.w; i += stride) {
+      final u = (i + 0.5) / b.w;
+      final ww = h[6] * u + h[7] * v + 1.0;
+      if (ww.abs() < 1e-9) continue;
+      final x = (h[0] * u + h[1] * v + h[2]) / ww;
+      final y = (h[3] * u + h[4] * v + h[5]) / ww;
+      if (x < 0 || x > 1 || y < 0 || y > 1) continue;
+      final ox = x * o.w - 0.5;
+      final oy = y * o.h - 0.5;
+      final x0 = ox.floor();
+      final y0 = oy.floor();
+      if (x0 < 0 || y0 < 0 || x0 + 1 >= o.w || y0 + 1 >= o.h) continue;
+      final fx = ox - x0;
+      final fy = oy - y0;
+      final i00 = y0 * o.w + x0;
+      final i10 = i00 + 1;
+      final i01 = i00 + o.w;
+      final i11 = i01 + 1;
+      final ov = oDog[i00] * (1 - fx) * (1 - fy) +
+          oDog[i10] * fx * (1 - fy) +
+          oDog[i01] * (1 - fx) * fy +
+          oDog[i11] * fx * fy;
+      final bv = bDog[j * b.w + i];
+      sumB += bv;
+      sumO += ov;
+      sumBB += bv * bv;
+      sumOO += ov * ov;
+      sumBO += bv * ov;
+      count++;
+    }
+  }
+  if (count < 200) return -1;
+  final n = count.toDouble();
+  final meanB = sumB / n;
+  final meanO = sumO / n;
+  final varB = sumBB / n - meanB * meanB;
+  final varO = sumOO / n - meanO * meanO;
+  final cov = sumBO / n - meanB * meanO;
+  final denom = math.sqrt(math.max(varB, 0) * math.max(varO, 0));
+  return denom > 1e-9 ? cov / denom : 0.0;
+}
 
 // ---------------------------------------------------------------- 内部実装
 
@@ -501,64 +563,43 @@ Future<_Gray?> _grayFrom(ui.Image src, int maxDim) async {
   return _Gray(w, h, lum, gx, gy);
 }
 
-double _meanSquaredError(
-  _Gray b,
-  _Gray o,
-  List<double> h,
-  int stride,
-) {
-  var sum = 0.0;
-  var count = 0;
-  for (var j = 0; j < b.h; j += stride) {
-    final v = (j + 0.5) / b.h;
-    for (var i = 0; i < b.w; i += stride) {
-      final u = (i + 0.5) / b.w;
-      final ww = h[6] * u + h[7] * v + 1.0;
-      if (ww.abs() < 1e-9) continue;
-      final x = (h[0] * u + h[1] * v + h[2]) / ww;
-      final y = (h[3] * u + h[4] * v + h[5]) / ww;
-      if (x < 0 || x > 1 || y < 0 || y > 1) continue;
-      final ox = x * o.w - 0.5;
-      final oy = y * o.h - 0.5;
-      final x0 = ox.floor();
-      final y0 = oy.floor();
-      if (x0 < 0 || y0 < 0 || x0 + 1 >= o.w || y0 + 1 >= o.h) continue;
-      final fx = ox - x0;
-      final fy = oy - y0;
-      final i00 = y0 * o.w + x0;
-      final i10 = i00 + 1;
-      final i01 = i00 + o.w;
-      final i11 = i01 + 1;
-      final ov = o.data[i00] * (1 - fx) * (1 - fy) +
-          o.data[i10] * fx * (1 - fy) +
-          o.data[i01] * (1 - fx) * fy +
-          o.data[i11] * fx * fy;
-      final r = ov - b.data[j * b.w + i];
-      sum += r * r;
-      count++;
-    }
-  }
-  if (count == 0) return double.infinity;
-  return sum / count;
-}
 
-/// ガウス・ニュートン法で射影変換 h（base 正規化→overlay 正規化）を詰める。
-(List<double>, double)? _eccRefine(
+// ------------------------------------------------- NCC を最大化する精密化
+
+/// 「一致率（正規化相互相関）」そのものを最大化するように射影変換を詰める。
+///
+/// 以前は二乗誤差（明るさの差）を最小化していたが、それだと
+/// 「明るさのレベルを合わせる」方向に引っぱられて、いちばん大事な
+/// 一致率が下がることがあった。ここでは評価関数を一致率そのものにして、
+/// 必ず「一致率が上がるときだけ」変換を採用する。
+///
+/// 返り値は (補正した変換, そのときの一致率)。
+(List<double>, double)? _refineByNccDog(
   _Gray b,
   _Gray o,
   List<double> hInit,
   int maxIter,
   int stride,
 ) {
+  final shortSide = math.min(b.w, b.h);
+  final r1 = math.max(2, (shortSide * 0.013).round());
+  final r2 = math.max(8, (shortSide * 0.083).round());
+  final bBand = _bandPass(b, r1, r2);
+  final oBand = _bandPass(o, r1, r2);
+
   var h = List<double>.from(hInit);
-  var err = _meanSquaredError(b, o, h, stride);
-  if (!err.isFinite) return null;
+  var best = _correlate(b, bBand, o, oBand, h, null, null, stride).corr;
+  if (!best.isFinite) return null;
+
+  final cap = ((b.w ~/ stride) + 1) * ((b.h ~/ stride) + 1);
+  final bv = Float64List(cap);
+  final ovv = Float64List(cap);
+  final jac = Float64List(cap * 8);
+  final a = Float64List(64);
+  final g = Float64List(8);
 
   for (var iter = 0; iter < maxIter; iter++) {
-    final a = List<List<double>>.generate(8, (_) => List<double>.filled(8, 0));
-    final gv = List<double>.filled(8, 0);
-    var count = 0;
-
+    var n = 0;
     for (var j = 0; j < b.h; j += stride) {
       final v = (j + 0.5) / b.h;
       for (var i = 0; i < b.w; i += stride) {
@@ -584,64 +625,91 @@ double _meanSquaredError(
         final w01 = (1 - fx) * fy;
         final w11 = fx * fy;
 
-        final ov = o.data[i00] * w00 +
-            o.data[i10] * w10 +
-            o.data[i01] * w01 +
-            o.data[i11] * w11;
-        final sx = o.gx[i00] * w00 + o.gx[i10] * w10 + o.gx[i01] * w01 + o.gx[i11] * w11;
-        final sy = o.gy[i00] * w00 + o.gy[i10] * w10 + o.gy[i01] * w01 + o.gy[i11] * w11;
+        bv[n] = bBand[j * b.w + i];
+        ovv[n] = oBand[i00] * w00 +
+            oBand[i10] * w10 +
+            oBand[i01] * w01 +
+            oBand[i11] * w11;
 
-        final r = ov - b.data[j * b.w + i];
+        // overlay 画像の勾配（正規化座標あたり）
+        final sx = ((oBand[i10] - oBand[i00]) * (1 - fy) +
+                (oBand[i11] - oBand[i01]) * fy) *
+            o.w;
+        final sy = ((oBand[i01] - oBand[i00]) * (1 - fx) +
+                (oBand[i11] - oBand[i10]) * fx) *
+            o.h;
 
         final inv = 1.0 / ww;
         final s = sx * x + sy * y;
-        final jv = <double>[
-          sx * u * inv,
-          sx * v * inv,
-          sx * inv,
-          sy * u * inv,
-          sy * v * inv,
-          sy * inv,
-          -u * s * inv,
-          -v * s * inv,
-        ];
+        final k = n * 8;
+        jac[k] = sx * u * inv;
+        jac[k + 1] = sx * v * inv;
+        jac[k + 2] = sx * inv;
+        jac[k + 3] = sy * u * inv;
+        jac[k + 4] = sy * v * inv;
+        jac[k + 5] = sy * inv;
+        jac[k + 6] = -u * s * inv;
+        jac[k + 7] = -v * s * inv;
+        n++;
+      }
+    }
+    if (n < 200) break;
 
-        for (var p = 0; p < 8; p++) {
-          final jp = jv[p];
-          gv[p] += jp * r;
-          for (var q = p; q < 8; q++) {
-            a[p][q] += jp * jv[q];
-          }
+    // 平均を引いて「明るさの好み」を消す
+    var mb = 0.0, mo = 0.0;
+    for (var k = 0; k < n; k++) {
+      mb += bv[k];
+      mo += ovv[k];
+    }
+    mb /= n;
+    mo /= n;
+    var nb = 0.0, no = 0.0;
+    for (var k = 0; k < n; k++) {
+      final db = bv[k] - mb;
+      final dO = ovv[k] - mo;
+      nb += db * db;
+      no += dO * dO;
+    }
+    nb = math.sqrt(nb);
+    no = math.sqrt(no);
+    if (nb < 1e-9 || no < 1e-9) break;
+
+    // 正規化した2つの模様の差を最小化 = 一致率の最大化
+    a.fillRange(0, 64, 0);
+    g.fillRange(0, 8, 0);
+    for (var k = 0; k < n; k++) {
+      final res = (ovv[k] - mo) / no - (bv[k] - mb) / nb;
+      final base = k * 8;
+      for (var p = 0; p < 8; p++) {
+        final jp = jac[base + p] / no;
+        g[p] += jp * res;
+        for (var q = p; q < 8; q++) {
+          a[p * 8 + q] += jp * (jac[base + q] / no);
         }
-        count++;
       }
     }
-    if (count < 64) break;
-
-    // 対称行列に戻す
     for (var p = 0; p < 8; p++) {
-      for (var q = p; q < 8; q++) {
-        a[q][p] = a[p][q];
+      for (var q = p + 1; q < 8; q++) {
+        a[q * 8 + p] = a[p * 8 + q];
       }
     }
 
-    // 減衰付き（レーベンバーグ）で解く
     var trace = 0.0;
     for (var p = 0; p < 8; p++) {
-      trace += a[p][p];
+      trace += a[p * 8 + p];
     }
-    final damp = math.max(trace * 1e-6, 1e-9);
+    final damp = math.max(trace * 1e-6, 1e-12);
     final m = List<List<double>>.generate(8, (_) => List<double>.filled(9, 0));
     for (var p = 0; p < 8; p++) {
       for (var q = 0; q < 8; q++) {
-        m[p][q] = a[p][q];
+        m[p][q] = a[p * 8 + q];
       }
       m[p][p] += damp;
-      m[p][8] = -gv[p];
+      m[p][8] = -g[p];
     }
     final delta = solveLinearSystem(m, 8);
 
-    // 線探索：誤差が減るまでステップを縮める
+    // 一致率が上がったときだけ採用（下がるならステップを縮める）
     var step = 1.0;
     var accepted = false;
     for (var k = 0; k < 6; k++) {
@@ -649,10 +717,11 @@ double _meanSquaredError(
         for (var p = 0; p < 8; p++) h[p] + delta[p] * step,
         h[8],
       ];
-      final e = _meanSquaredError(b, o, cand, stride);
-      if (e < err) {
-        h = _normalizeHomography(cand);
-        err = e;
+      final hn = _normalizeHomography(cand);
+      final sc = _correlate(b, bBand, o, oBand, hn, null, null, stride).corr;
+      if (sc > best + 1e-9) {
+        h = hn;
+        best = sc;
         accepted = true;
         break;
       }
@@ -667,6 +736,5 @@ double _meanSquaredError(
     if (maxDelta < 1e-7) break;
   }
 
-  if (!err.isFinite) return null;
-  return (h, err);
+  return (h, best);
 }
