@@ -8,13 +8,10 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../app_theme.dart';
-import '../services/auth_service.dart';
-import '../services/settings_service.dart';
 import '../utils/auto_align.dart';
 import '../utils/card_detect.dart';
 import '../utils/perspective.dart';
 import '../widgets/alignment_grid_painter.dart';
-import 'lock_screen.dart';
 
 /// 画像を重ねて見比べるメイン画面。
 /// 拡大縮小・回転・移動に加えて、4隅を指定した台形補正（射影変換）で
@@ -26,8 +23,7 @@ class CompareScreen extends StatefulWidget {
   State<CompareScreen> createState() => _CompareScreenState();
 }
 
-class _CompareScreenState extends State<CompareScreen>
-    with WidgetsBindingObserver {
+class _CompareScreenState extends State<CompareScreen> {
   // ---- 画像 ----
   ImageProvider? _baseImage;
   ImageProvider? _overlayImage;
@@ -77,46 +73,18 @@ class _CompareScreenState extends State<CompareScreen>
   bool _scoring = false;
   Timer? _scoreTimer; // 操作が落ち着いたら再計算する
 
-  // ライフサイクル（バックグラウンド→復帰で再ロック）
-  bool _needsRelock = false;
-
   final ImagePicker _picker = ImagePicker();
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _loadSamples();
   }
 
   @override
   void dispose() {
     _scoreTimer?.cancel();
-    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!SettingsService.instance.biometricEnabled) return;
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
-      _needsRelock = true;
-    } else if (state == AppLifecycleState.resumed && _needsRelock) {
-      _needsRelock = false;
-      _relock();
-    }
-  }
-
-  Future<void> _relock() async {
-    final ok = await AuthService.instance.authenticate();
-    if (!mounted) return;
-    if (!ok) {
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute<void>(builder: (_) => const LockScreen()),
-        (route) => false,
-      );
-    }
   }
 
   // ---------- 画像の読み込み ----------
@@ -628,7 +596,7 @@ class _CompareScreenState extends State<CompareScreen>
             ),
           ),
           IconButton(
-            tooltip: '設定',
+            tooltip: '写真の入れ替え',
             onPressed: _openSettingsSheet,
             icon: const Icon(Icons.settings_rounded),
           ),
@@ -1386,7 +1354,7 @@ class _CompareScreenState extends State<CompareScreen>
     );
   }
 
-  /// 設定シート（指紋認証のON/OFF）
+  /// 写真を選び直すシート
   void _openSettingsSheet() {
     showModalBottomSheet<void>(
       context: context,
@@ -1395,80 +1363,48 @@ class _CompareScreenState extends State<CompareScreen>
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (sheetContext) {
-        return StatefulBuilder(
-          builder: (context, setSheetState) {
-            final enabled = SettingsService.instance.biometricEnabled;
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(24, 18, 24, 24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      '設定',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.2,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      value: enabled,
-                      activeThumbColor: AppColors.crimson,
-                      title: const Text(
-                        '起動時に指紋認証でロック',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      subtitle: const Text(
-                        'アプリを開いたとき、指紋認証を求めます',
-                        style: TextStyle(fontSize: 12, color: AppColors.inkSoft),
-                      ),
-                      onChanged: (v) async {
-                        SettingsService.instance.setBiometricEnabled(v);
-                        setSheetState(() {});
-                        setState(() {});
-                        if (v) {
-                          final ok = await AuthService.instance.authenticate();
-                          if (!ok && mounted) {
-                            _toast('指紋認証を確認できませんでした');
-                          }
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      '※ 指紋認証は端末側の機能です。Web プレビューでは利用できません。',
-                      style: TextStyle(fontSize: 11.5, color: AppColors.inkSoft),
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: () => _pickImage(isBase: true),
-                        icon: const Icon(Icons.photo_library_outlined),
-                        label: const Text('基準の写真を選び直す'),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: () => _pickImage(isBase: false),
-                        icon: const Icon(Icons.layers_outlined),
-                        label: const Text('重ねる写真を選び直す'),
-                      ),
-                    ),
-                  ],
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(24, 18, 24, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '写真の入れ替え',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1.2,
+                  ),
                 ),
-              ),
-            );
-          },
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      Navigator.of(sheetContext).pop();
+                      _pickImage(isBase: true);
+                    },
+                    icon: const Icon(Icons.photo_library_outlined),
+                    label: const Text('基準の写真を選び直す'),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () {
+                      Navigator.of(sheetContext).pop();
+                      _pickImage(isBase: false);
+                    },
+                    icon: const Icon(Icons.layers_outlined),
+                    label: const Text('重ねる写真を選び直す'),
+                  ),
+                ),
+              ],
+            ),
+          ),
         );
       },
     );

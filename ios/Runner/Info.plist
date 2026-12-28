@@ -26,8 +26,6 @@
 	<string>比較する写真を選ぶために写真ライブラリを使用します。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>その場で写真を撮って比較するためにカメラを使用します。</string>
-	<key>NSFaceIDUsageDescription</key>
-	<string>作品を保護するためにFace ID / Touch ID を使用します。</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

@@ -174,3 +174,10 @@ flutter build ios
 - 赤い枠の「微調整」のかたまりにまとめ、「歩幅」と「戻す」ボタンを同じ枠に置きました。
 - ずらした量を「横◯ 縦◯px」で表示します。
 - 歩幅を広げました（こまか 0.3% / ふつう 1.0% / おおき 3.0%＝キャンバス短辺比）。
+
+## v1.10.0
+
+- 起動時の指紋認証（生体認証）を削除しました。アプリを開くとすぐに比較画面に入ります。
+- あわせて、ロック画面（lock_screen.dart）、認証サービス（auth_service.dart）、設定サービス（settings_service.dart）と local_auth パッケージを削除。バックグラウンド復帰時の再ロック処理も削除。
+- Android: USE_BIOMETRIC / USE_FINGERPRINT の権限を削除し、MainActivity を FlutterActivity に戻しました。iOS: NSFaceIDUsageDescription を削除。
+- 右上の歯車（旧「設定」）は「写真の入れ替え」になり、写真を選び直すだけのシートを開きます。
