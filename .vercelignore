@@ -1,0 +1,16 @@
+# 静的サイト公開（web_release をそのまま配信）なので、ソースとビルド資材はアップしない
+/android/
+/ios/
+/lib/
+/test/
+/build/
+/.dart_tool/
+/.idea/
+/store/
+/assets/
+/analysis_options.yaml
+/*.iml
+/*.log
+/web/
+/pubspec.yaml
+/pubspec.lock
