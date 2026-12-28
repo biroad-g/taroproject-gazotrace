@@ -66,8 +66,13 @@ Matrix4 homographyFromQuad(List<Offset> src, List<Offset> dst) {
   return m;
 }
 
-List<double> _solveLinear(List<List<double>> m) {
-  const n = 8;
+/// n 元連立一次方程式（拡大係数行列 n×n+1）をガウスの消去法で解く。
+/// 解けない場合はゼロベクトルを返す。
+List<double> solveLinearSystem(List<List<double>> m, int n) {
+  return _solveLinear(m, n);
+}
+
+List<double> _solveLinear(List<List<double>> m, [int n = 8]) {
   for (var col = 0; col < n; col++) {
     var pivot = col;
     for (var r = col + 1; r < n; r++) {

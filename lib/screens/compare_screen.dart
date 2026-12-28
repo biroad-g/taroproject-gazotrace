@@ -10,6 +10,7 @@ import 'package:image_picker/image_picker.dart';
 import '../app_theme.dart';
 import '../services/auth_service.dart';
 import '../services/settings_service.dart';
+import '../utils/auto_align.dart';
 import '../utils/perspective.dart';
 import '../widgets/alignment_grid_painter.dart';
 import 'lock_screen.dart';
@@ -48,8 +49,12 @@ class _CompareScreenState extends State<CompareScreen>
   bool _quadMode = false;
   List<Offset>? _srcQuadNorm; // 重ね画像の4隅（キャンバスに対する 0..1）
   List<Offset>? _dstQuadNorm; // 合わせ先の4隅（キャンバスに対する 0..1）
+  // まっすぐ比較用：それぞれの写真の「用紙の四隅」（キャンバス座標 0..1）
+  List<Offset>? _baseQuadNorm;
+  List<Offset>? _overlayQuadNorm;
   bool _editBaseCorners = false; // ハンドルで調整する対象（false=重ね画像, true=基準画像）
   bool _rectifyMode = false; // 両方の写真を正面（長方形）に補正して重ねるモード
+  bool _autoRegistered = false; // 自動照合の結果を適用中（四隅ハンドルを出さない）
   Size _canvasSize = Size.zero;
 
   // ---- 表示コントロール ----
@@ -57,6 +62,7 @@ class _CompareScreenState extends State<CompareScreen>
   bool _showOverlay = true;
   bool _showGrid = false;
   bool _peekingBase = false;
+  bool _registering = false; // 自動照合の実行中
 
   // ライフサイクル（バックグラウンド→復帰で再ロック）
   bool _needsRelock = false;
@@ -122,6 +128,10 @@ class _CompareScreenState extends State<CompareScreen>
         _opacity = 0.55;
         _showOverlay = true;
       });
+      // 読み込み後に自動照合（傾き・拡大・遠近を合わせる）
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _autoRegister(announce: true);
+      });
     } catch (e) {
       // サンプルが無い場合は空のまま（ユーザーが画像を選ぶ）
       if (kDebugMode) {
@@ -162,6 +172,12 @@ class _CompareScreenState extends State<CompareScreen>
         }
       });
       _toast(isBase ? '基準の写真を読み込みました' : '重ねる写真を読み込みました');
+      // 2枚がそろったら自動で照合する
+      if (_baseImage != null && _overlayImage != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _autoRegister(announce: true);
+        });
+      }
     } catch (e) {
       _toast('画像を読み込めませんでした。もう一度お試しください。');
     }
@@ -179,6 +195,8 @@ class _CompareScreenState extends State<CompareScreen>
   void _clearQuad() {
     _srcQuadNorm = null;
     _dstQuadNorm = null;
+    _baseQuadNorm = null;
+    _overlayQuadNorm = null;
   }
 
   void _resetAllTransform({bool silent = false}) {
@@ -190,6 +208,7 @@ class _CompareScreenState extends State<CompareScreen>
       _clearQuad();
       _quadMode = false;
       _rectifyMode = false;
+      _autoRegistered = false;
     }
 
     if (silent) {
@@ -274,6 +293,8 @@ class _CompareScreenState extends State<CompareScreen>
     setState(() {
       _srcQuadNorm = src;
       _dstQuadNorm = dst;
+      _baseQuadNorm = dst;
+      _overlayQuadNorm = src;
       _quadMode = true;
       _showOverlay = true;
       _opacity = _opacity < 0.05 ? 0.5 : _opacity;
@@ -283,6 +304,103 @@ class _CompareScreenState extends State<CompareScreen>
       _toast('まっすぐ比較を更新しました');
     } else {
       _toast('四隅を自動で合わせました。丸をつまんで微調整できます');
+    }
+  }
+
+  /// 画像の明暗パターンを直接照合して、重ね画像を基準画像に自動で合わせる。
+  /// 傾き・拡大・遠近のずれを射影変換として求める。
+  Future<void> _autoRegister({bool announce = true}) async {
+    if (_baseImage == null || _overlayImage == null) return;
+    if (_canvasSize == Size.zero) return;
+    if (_registering) return;
+
+    setState(() => _registering = true);
+    try {
+      final baseNative = await _decodeNative(_baseImage);
+      final overlayNative = await _decodeNative(_overlayImage);
+      if (baseNative == null || overlayNative == null) {
+        if (mounted) setState(() => _registering = false);
+        _toast('画像を読み込めませんでした');
+        return;
+      }
+
+      final result = await registerOverlayImages(baseNative, overlayNative);
+      if (!mounted) return;
+
+      if (result == null) {
+        setState(() => _registering = false);
+        _toast('自動照合できませんでした。「四隅」で手動調整してください');
+        return;
+      }
+
+      // 基準画像の描画位置（contain で中央寄せ）
+      final baseRect = containRect(_basePixelSize, _canvasSize);
+      // base の正規化座標 → キャンバス座標
+      Offset baseToCanvas(Offset n) => Offset(
+            baseRect.left + n.dx * baseRect.width,
+            baseRect.top + n.dy * baseRect.height,
+          );
+      // overlay の「画像全体」の正規化座標 → base の正規化座標（照合結果）
+      final h = result.homography;
+
+      // overlay 画像の四隅（0..1）を base 座標へ移し、さらにキャンバス座標へ
+      final overlayFullQuad = kFullQuad;
+      final mappedInBase =
+          overlayFullQuad.map((p) => applyHomography(h, p)).toList();
+
+      // キャンバス座標での overlay 四隅
+      final mappedInCanvas = mappedInBase.map(baseToCanvas).toList();
+
+      // overlay をどう置けばこの位置に来るか：
+      // 現在の overlay の描画位置は containRect(_overlayPixelSize, _canvasSize)。
+      final overlayRect = containRect(_overlayPixelSize, _canvasSize);
+      Offset overlayToCanvas(Offset n) => Offset(
+            overlayRect.left + n.dx * overlayRect.width,
+            overlayRect.top + n.dy * overlayRect.height,
+          );
+
+      final src = overlayFullQuad.map(overlayToCanvas).toList().map((p) {
+        return Offset(p.dx / _canvasSize.width, p.dy / _canvasSize.height);
+      }).toList();
+      final dst = mappedInCanvas
+          .map((p) => Offset(p.dx / _canvasSize.width, p.dy / _canvasSize.height))
+          .toList();
+
+      // 「まっすぐ比較」用に、基準画像の用紙の四隅（キャンバス座標）も作る
+      final baseQuadCanvas = result.baseQuad.map(baseToCanvas).map((p) {
+        return Offset(p.dx / _canvasSize.width, p.dy / _canvasSize.height);
+      }).toList();
+      final overlayQuadCanvas = result.overlayQuad.map((n) {
+        final p = overlayToCanvas(n);
+        return Offset(p.dx / _canvasSize.width, p.dy / _canvasSize.height);
+      }).toList();
+
+      setState(() {
+        _registering = false;
+        _srcQuadNorm = src;
+        _dstQuadNorm = dst;
+        _baseQuadNorm = baseQuadCanvas;
+        _overlayQuadNorm = overlayQuadCanvas;
+        // base 側はそのまま。オーバーレイ側だけを射影変換で合わせる。
+        _quadMode = false;
+        _rectifyMode = false;
+        _autoRegistered = true;
+        _scale = 1.0;
+        _rotation = 0.0;
+        _offset = Offset.zero;
+        _showOverlay = true;
+        _opacity = _opacity < 0.05 ? 0.55 : _opacity;
+      });
+
+      if (announce) {
+        _toast(result.refined
+            ? '自動照合しました（傾き・拡大・遠近を合わせました）'
+            : '自動照合しました');
+      }
+    } catch (e) {
+      if (kDebugMode) debugPrint('auto register failed: $e');
+      if (mounted) setState(() => _registering = false);
+      _toast('自動照合できませんでした。「四隅」で手動調整してください');
     }
   }
 
@@ -318,8 +436,10 @@ class _CompareScreenState extends State<CompareScreen>
       );
       if (_editBaseCorners) {
         _dstQuadNorm = quad;
+        _baseQuadNorm = quad;
       } else {
         _srcQuadNorm = quad;
+        _overlayQuadNorm = quad;
       }
     });
   }
@@ -506,7 +626,9 @@ class _CompareScreenState extends State<CompareScreen>
                               ? 'まっすぐ比較 ${(_opacity * 100).round()}%'
                               : _quadMode
                                   ? '四隅補正 ${(_opacity * 100).round()}%'
-                                  : '重ね合わせ ${(_opacity * 100).round()}%',
+                                  : _autoRegistered
+                                      ? '自動照合 ${(_opacity * 100).round()}%'
+                                      : '重ね合わせ ${(_opacity * 100).round()}%',
                     ),
                   ),
 
@@ -530,8 +652,9 @@ class _CompareScreenState extends State<CompareScreen>
 
   /// まっすぐ比較モードの出力先（基準の四隅から作る長方形）
   Rect? _canonicalRect() {
-    if (_dstQuadNorm == null || _canvasSize == Size.zero) return null;
-    final q = _dstQuadNorm!
+    final ref = _baseQuadNorm ?? _dstQuadNorm;
+    if (ref == null || _canvasSize == Size.zero) return null;
+    final q = ref
         .map((n) => Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
         .toList();
     double d(Offset a, Offset b) => (a - b).distance;
@@ -549,7 +672,7 @@ class _CompareScreenState extends State<CompareScreen>
     );
 
     if (!_rectifyMode) return plain;
-    final dstQuad = _dstQuadNorm;
+    final dstQuad = _baseQuadNorm ?? _dstQuadNorm;
     final target = _canonicalRect();
     if (dstQuad == null || target == null) return plain;
 
@@ -579,15 +702,19 @@ class _CompareScreenState extends State<CompareScreen>
       ),
     );
 
-    if (!_quadMode || _srcQuadNorm == null || _dstQuadNorm == null) {
+    if (!_quadMode && !_autoRegistered) {
+      return child;
+    }
+    if (_srcQuadNorm == null || _dstQuadNorm == null) {
       return child;
     }
 
     // まっすぐ比較：重ね画像も基準と同じ長方形に補正する
     if (_rectifyMode) {
       final target = _canonicalRect();
-      if (target != null) {
-        final src = _srcQuadNorm!
+      final srcQuad = _overlayQuadNorm ?? _srcQuadNorm;
+      if (target != null && srcQuad != null) {
+        final src = srcQuad
             .map((n) =>
                 Offset(n.dx * _canvasSize.width, n.dy * _canvasSize.height))
             .toList();
@@ -821,10 +948,12 @@ class _CompareScreenState extends State<CompareScreen>
             children: [
               Expanded(
                 child: _QuadButton(
-                  icon: Icons.auto_fix_high_rounded,
-                  label: '自動で合わせる',
+                  icon: _registering
+                      ? Icons.hourglass_top_rounded
+                      : Icons.auto_fix_high_rounded,
+                  label: _registering ? '照合中…' : '自動照合',
                   filled: true,
-                  onTap: _autoFit,
+                  onTap: _registering ? null : () => _autoRegister(),
                 ),
               ),
               const SizedBox(width: 8),
@@ -835,14 +964,17 @@ class _CompareScreenState extends State<CompareScreen>
                   filled: _rectifyMode,
                   onTap: () async {
                     if (_srcQuadNorm == null || _dstQuadNorm == null) {
-                      await _autoFit();
+                      await _autoRegister(announce: false);
                     }
                     if (!mounted) return;
                     setState(() {
                       _rectifyMode = !_rectifyMode;
                       if (_rectifyMode) {
                         _quadMode = false;
+                        _autoRegistered = false;
                         _showOverlay = true;
+                      } else if (_srcQuadNorm != null) {
+                        _autoRegistered = true;
                       }
                     });
                     _toast(_rectifyMode
@@ -857,12 +989,13 @@ class _CompareScreenState extends State<CompareScreen>
                   icon: _quadMode
                       ? Icons.check_circle_rounded
                       : Icons.crop_free_rounded,
-                  label: _quadMode ? '四隅 ON' : '四隅 OFF',
+                  label: _quadMode ? '四隅 手動ON' : '四隅 手動OFF',
                   filled: false,
                   onTap: () => setState(() {
                     _quadMode = !_quadMode;
                     if (_quadMode) {
                       _rectifyMode = false;
+                      _autoRegistered = false;
                       if (_dstQuadNorm == null) _autoFit();
                     }
                   }),
@@ -1037,7 +1170,7 @@ class _QuadButton extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool filled;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
