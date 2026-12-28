@@ -1,16 +1,77 @@
-# image_overlay_compare
+# 画像トレース
 
-A new Flutter project.
+角度の違う写真や絵（名刺・書類・お軸など）を重ねて、同じものかどうかを確かめる Flutter アプリです。
 
-## Getting Started
+- **四隅補正（遠近補正）**: 写真の四隅をドラッグして紙の角に合わせると、射影変換で歪みを直して重ねます
+- **まっすぐ比較**: 2枚の写真を両方とも同じ長方形に補正し、角度が違っていても平面で比較します
+- **自動で合わせる**: 白い紙の四隅を自動検出します（失敗時は全画面の四隅にフォールバック）
+- **操作**: ピンチで拡大縮小、ドラッグで移動、回転、左右反転、不透明度スライダー、方眼グリッド、長押しで下の画像だけ表示
+- **指紋認証ロック**: 起動時と復帰時に指紋／顔認証で保護（設定で ON/OFF 可）
+- **対応**: Android（署名付き APK）／ iOS（要 Mac + Xcode）／ Web
 
-This project is a starting point for a Flutter application.
+## バージョン
 
-A few resources to get you started if this is your first Flutter project:
+1.0.2 (versionCode 3)
 
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
+## ディレクトリ構成
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+| パス | 内容 |
+| --- | --- |
+| `lib/` | アプリ本体（Dart） |
+| `lib/utils/perspective.dart` | 射影変換（ホモグラフィ）と四隅の自動検出 |
+| `lib/screens/compare_screen.dart` | 比較画面 |
+| `lib/services/` | 指紋認証・設定 |
+| `assets/samples/` | 名刺・観音様のサンプル画像 |
+| `store/` | ストア用サムネイル2枚、アイコン提案3案 |
+| `web_release/` | Web 公開用のビルド出力（Vercel がそのまま配信） |
+| `vercel.json` | Vercel の配信設定（キャッシュヘッダー） |
+
+## Web サイトの公開（Vercel）
+
+`web_release/` にビルド済みの Web 出力を同梱しているので、Vercel 側でビルドは不要です。
+
+1. [Vercel](https://vercel.com/) にログイン → **Add New…** → **Project**
+2. **Import Git Repository** から `biroad-g/taroproject-gazotrace` を選択
+3. 設定は自動で読み込まれます（`vercel.json` により outputDirectory は `web_release`、Framework は None）
+4. **Deploy** を押すだけ
+
+公開後の URL は `https://<プロジェクト名>.vercel.app` になります。
+
+### Web ビルドを更新する場合
+
+```bash
+flutter build web --release --pwa-strategy=none \
+  --dart-define=flutter.inspector.structuredErrors=false
+rm -rf web_release && cp -r build/web web_release
+# サービスワーカーを自己解除版に置き換え（下記「注意」参照）
+git add web_release && git commit -m "Update web build" && git push
+```
+
+Vercel に push すると自動で再デプロイされます。
+
+### 注意（サービスワーカー）
+
+`--pwa-strategy=none` でビルドすると `flutter_service_worker.js` が**空ファイル**として出力されます。
+そのまま配信すると、以前のバージョンをキャッシュしたブラウザに古い画面が残り続けます。
+`web_release/flutter_service_worker.js` はキャッシュを消して自己解除するスクリプトに差し替えてあり、
+`vercel.json` でこのファイルと `index.html` に `no-cache` ヘッダーを付けています。
+
+## Android のビルド
+
+```bash
+flutter build apk --release
+# 出力: build/app/outputs/flutter-apk/app-release.apk
+```
+
+署名は `android/key.properties` と `android/release-key.jks` を使用します。
+**どちらも `.gitignore` で除外済み**です（リポジトリには含まれません）。
+
+## iOS のビルド
+
+macOS + Xcode が必要です。
+
+```bash
+flutter build ios
+```
+
+`ios/Runner/Info.plist` に写真・カメラ・Face ID の利用目的、縦向き固定、表示名「画像トレース」を設定済みです。
