@@ -98,7 +98,8 @@ List<double> _solveLinear(List<List<double>> m) {
 /// 返り値は画像座標を 0..1 に正規化した [左上, 右上, 右下, 左下]。
 /// 検出できなかった／形が不自然な場合は null を返す。
 Future<List<Offset>?> detectCardCorners(ui.Image src) async {
-  const maxDim = 200;
+  // 解析解像度：四隅の精度を上げるため 480px に拡大（従来 200px）
+  const maxDim = 480;
   final scale = maxDim / math.max(src.width, src.height);
   final w = math.max(8, (src.width * scale).round());
   final h = math.max(8, (src.height * scale).round());
@@ -136,7 +137,9 @@ Future<List<Offset>?> detectCardCorners(ui.Image src) async {
   for (var i = 0; i < w * h; i++) {
     mask[i] = lum[i] >= threshold ? 1 : 0;
   }
-  final eroded = _erode(mask, w, h, 2);
+  // 収縮半径は画像サイズに比例させる（細い反射を切るのが目的）
+  final erodeR = math.max(2, (math.min(w, h) * 0.008).round());
+  final eroded = _erode(mask, w, h, erodeR);
 
   // 画面中央から連結領域をたどる（＝被写体の本体）
   final comp = _floodFill(eroded, w, h, (h ~/ 2) * w + (w ~/ 2));
@@ -179,8 +182,23 @@ Future<List<Offset>?> detectCardCorners(ui.Image src) async {
   if (quadArea < w * h * 0.05) return null;
   if (quadArea > w * h * 1.6) return null;
 
+  // 収縮ぶんだけ内側に寄っているので、重心から外側へ半収縮分だけ戻す
+  var cx = 0.0, cy = 0.0;
+  for (final p in quad) {
+    cx += p.dx;
+    cy += p.dy;
+  }
+  cx /= 4;
+  cy /= 4;
+  final grow = 1.0 + (erodeR * 1.6) / math.sqrt(quadArea);
+  final refined = [
+    for (final p in quad)
+      Offset(cx + (p.dx - cx) * grow, cy + (p.dy - cy) * grow),
+  ];
+  if (!_isConvexQuad(refined)) return null;
+
   Offset norm(Offset p) => Offset(p.dx / w, p.dy / h);
-  return quad.map(norm).toList();
+  return refined.map(norm).toList();
 }
 
 Uint8List _erode(Uint8List mask, int w, int h, int r) {
